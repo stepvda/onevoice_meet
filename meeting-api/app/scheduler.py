@@ -324,6 +324,16 @@ def _egress_orphan_reaper_job() -> None:
         log.warning("egress reaper: stopped %d untracked egress(es)", stopped)
 
 
+def _meetpp_tier2_watch_job() -> None:
+    """Email the platform admins when tier-2 transcription (meetpp-speech on
+    the Mac Studio) has been down for 15 minutes, and when it is back."""
+    from app.config import settings
+    from app.meetpp import tier2_watch
+
+    if settings.meetpp_enabled:
+        asyncio.run(tier2_watch.check())
+
+
 def start() -> None:
     if scheduler.running:
         return
@@ -397,6 +407,15 @@ def start() -> None:
         _egress_orphan_reaper_job,
         IntervalTrigger(seconds=60),
         id="egress_orphan_reaper",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
+    # Every 60s — Meet++ tier-2 outage alert (see the job).
+    scheduler.add_job(
+        _meetpp_tier2_watch_job,
+        IntervalTrigger(seconds=60),
+        id="meetpp_tier2_watch",
         replace_existing=True,
         max_instances=1,
         coalesce=True,

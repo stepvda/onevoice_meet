@@ -1613,7 +1613,9 @@
       "reconnecting": "Transcription reconnecting",
       "speakerDown": "{{name}}: no transcript — restarting",
       "speakerHint": "Audio is received but no text for 20 s; the agent restarts this consumer.",
-      "starting": "Starting transcription…"
+      "starting": "Starting transcription…",
+      "tier2Down": "Mac Studio offline — live-quality transcript",
+      "tier2DownHint": "meetpp-speech on the Mac Studio is not answering. Captions come from the smaller live model and the transcript is not refined after the meeting. Platform admins are emailed after 15 minutes."
     },
     "tabs": {
       "actions": "Actions",

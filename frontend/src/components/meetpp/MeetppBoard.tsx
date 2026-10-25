@@ -300,9 +300,12 @@ function AgentStatus({ compact }: { compact?: boolean }) {
   const { t } = useTranslation();
   const agent = useMeetpp((s) => s.agent);
   const session = useMeetpp((s) => s.snap?.session);
+  const isChair = useMeetpp((s) => s.ctx.isChair);
   const speakers = agent?.speakers ?? [];
   const failing = speakers.filter((s) => !s.ok);
   const ai = session?.ai?.status ?? "ok";
+  // "off" = no tier 2 configured; "down" = configured but not answering.
+  const tier2Down = (agent?.tier2 ?? session?.agent?.tier2) === "down";
   let dot = "bg-emerald-500";
   let text = t("meetpp.status.listening", { defaultValue: "Listening · {{n}} speakers", n: speakers.length });
   if (session?.status === "paused" || agent?.status === "paused") {
@@ -328,6 +331,12 @@ function AgentStatus({ compact }: { compact?: boolean }) {
         <span className="inline-flex items-center gap-1 text-amber-700">
           <span className="h-2 w-2 rounded-full bg-amber-500" />
           {t("meetpp.status.aiPaused", { defaultValue: "AI paused — retrying" })}
+        </span>
+      )}
+      {isChair && tier2Down && (
+        <span className="inline-flex items-center gap-1 text-amber-700" title={t("meetpp.status.tier2DownHint", { defaultValue: "meetpp-speech on the Mac Studio is not answering. Captions come from the smaller live model and the transcript is not refined after the meeting. Platform admins are emailed after 15 minutes." })}>
+          <span className="h-2 w-2 rounded-full bg-amber-500" />
+          {t("meetpp.status.tier2Down", { defaultValue: "Mac Studio offline — live-quality transcript" })}
         </span>
       )}
       {failing.map((s) => (
