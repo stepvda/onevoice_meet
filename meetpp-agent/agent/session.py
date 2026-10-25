@@ -506,6 +506,15 @@ class AgentSession:
                 res.detail[:120],
             )
             return
+        if res.detail:
+            log.info(
+                "MEETPP_STT sid=%s utterance=%s identity=%s model=%s %s",
+                self.sid,
+                item.utterance_id,
+                item.identity,
+                res.model,
+                res.detail[:120],
+            )
         self._post_segment(item, res.text, tier=1, avg_logprob=res.avg_logprob, no_speech_prob=res.no_speech_prob)
         if item.meta.get("tier2_tried"):
             # Tier 2 already had this utterance (and it is stored): it was busy

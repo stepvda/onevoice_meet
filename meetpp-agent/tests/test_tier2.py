@@ -28,6 +28,8 @@ SPEECH_SECRET = "speech-secret"
         ("we need to we need to we need to we need to", True),  # 3-gram × 4
         ("the the the the the the the the", True),
         ("we need to we need to we need to finish", False),  # only 3 repeats
+        ("ive,ive,ive,ive,ive,ive,ive,ive", True),  # no spaces between the copies
+        ("I don't get angry. I get even, " * 4, True),  # 7-word unit
         ("The board approves the budget. The board also approves the plan.", False),
         ("", False),
     ],
@@ -54,6 +56,7 @@ def test_tier2_prompt_budget():
     assert len(p) <= 600
     assert p.startswith("Meeting of OneVoice.") and p.endswith("w299")
     assert build_tier2_prompt("Short glossary.", "") == "Short glossary."
+    assert build_tier2_prompt("Short glossary.", "Item eight. " + "ive " * 10) == "Short glossary. Item eight."
 
 
 def verify(request: httpx.Request) -> None:

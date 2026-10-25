@@ -15,14 +15,13 @@ import asyncio
 import logging
 import re
 import time
-import zlib
 from typing import Callable
 
 import httpx
 
 from . import config
 from .poster import dumps, sign_request
-from .stt import tail_text
+from .stt import compression_ratio, cut_repetition, has_repetition_loop, tail_text
 
 log = logging.getLogger("meetpp.agent")
 
@@ -36,37 +35,8 @@ CONCURRENCY = 2
 CUT_TEXT_MIN_RATIO = 0.8
 BUSY_RETRY_CAP_S = 10.0
 
-_WORD_RE = re.compile(r"[\w']+", re.UNICODE)
 
-
-# ─── repetition guard ──────────────────────────────────────────────────────
-
-
-def has_repetition_loop(text: str, min_n: int = 3, max_n: int = 6, min_repeats: int = 4) -> bool:
-    """True when some n-gram (min_n ≤ n ≤ max_n words) is repeated back to
-    back at least ``min_repeats`` times, or a 1–2-word unit ≥ 8 times."""
-    words = [w.lower() for w in _WORD_RE.findall(text or "")]
-    checks = [(n, min_repeats) for n in range(min_n, max_n + 1)] + [(1, 8), (2, 8)]
-    for n, reps in checks:
-        if len(words) < n * reps:
-            continue
-        for i in range(0, len(words) - n * reps + 1):
-            gram = words[i : i + n]
-            k = 1
-            j = i + n
-            while j + n <= len(words) and words[j : j + n] == gram:
-                k += 1
-                if k >= reps:
-                    return True
-                j += n
-    return False
-
-
-def compression_ratio(text: str) -> float:
-    raw = (text or "").encode("utf-8")
-    if not raw:
-        return 0.0
-    return len(raw) / len(zlib.compress(raw))
+# ─── repetition guard (loop detection shared with tier 1, see stt.py) ──────
 
 
 def degenerate_reason(
@@ -95,7 +65,7 @@ def degenerate_reason(
 
 
 def build_tier2_prompt(glossary: str, context: str, max_chars: int = PROMPT_MAX_CHARS) -> str:
-    ctx = tail_text(context, CONTEXT_MAX_CHARS)
+    ctx = cut_repetition(tail_text(context, CONTEXT_MAX_CHARS))
     room = max_chars - len(ctx) - (1 if ctx else 0)
     g = re.sub(r"\s+", " ", glossary or "").strip()
     if len(g) > room:

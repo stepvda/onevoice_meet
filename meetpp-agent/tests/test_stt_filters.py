@@ -85,6 +85,31 @@ def test_postprocess_reasons():
     assert two.text == "Item one is closed. Now item two."
 
 
+def test_postprocess_loop_guard():
+    pp = STTEngine.postprocess
+    # faster-whisper returns the looping text when every temperature fails
+    cut = pp([seg("What is the transcript doing? It's a print…, it's a print…, it's a print…, it's a print…", cr=3.5)])
+    assert cut.dropped is None and cut.text == "What is the transcript doing?"
+    assert cut.detail.startswith("repetition cut from It's a print")
+    assert pp([seg("ive,ive,ive,ive,ive,ive,ive,ive,ive,ive,ive", cr=2.9)]).dropped == "repetition"
+    assert pp([seg("and…, and…, and…, and…, and…, and…, and…, and…, and…")]).dropped == "repetition"
+    assert pp([seg("Thank you…, Thank you…, Thank you…, Thank you…, Thank you…, Thank you…, Thank you…, Thank you…")]).dropped == "repetition"
+    assert pp([seg("I don't get angry. I get even, " * 4)]).dropped == "repetition"  # 7-word unit
+    assert pp([seg("HAHA" * 40)]).dropped == "repetition"  # no words to repeat, compression ratio
+    clean = pp([seg("No, no, no, no, that is not what we agreed.")], audio_s=3.0)
+    assert clean.dropped is None and clean.detail == ""
+
+
+def test_postprocess_too_fast():
+    pp = STTEngine.postprocess
+    loop3 = "ictor formally appointing ictor formally appointing ictor formally appointing ictor"
+    assert pp([seg(loop3)], audio_s=1.0).dropped == "too_fast"
+    replay = "David, you can take an opportunity to read through those 10 pages."  # earlier sentence, 0.9 s blip
+    assert pp([seg(replay)], audio_s=0.9).dropped == "too_fast"
+    assert pp([seg("So I think it's okay for now.")], audio_s=1.0).dropped is None
+    assert pp([seg(replay)], audio_s=0.0).dropped is None  # unknown duration: no rate check
+
+
 def test_tail_text_word_boundary():
     t = "alpha beta gamma delta epsilon"
     assert tail_text(t, 12) == "epsilon"
@@ -100,6 +125,14 @@ def test_build_prompt():
     assert len(tail) <= 200 and tail.endswith("word99") and not tail.startswith("ord")
     assert build_prompt("", "") is None
     assert build_prompt("", "hello there") == "hello there"
+
+
+def test_build_prompt_cuts_a_loop_from_the_tail():
+    # Short utterances from several speakers can add up to a loop the
+    # per-utterance guard does not see; it must not prime the next decode.
+    transcript = "We move to item eight. " + "and…, " * 9 + "Right."
+    assert build_prompt("Glossary.", transcript) == "Glossary. We move to item eight."
+    assert build_prompt("Glossary.", "ive,ive,ive,ive,ive,ive,ive,ive,ive") == "Glossary."
 
 
 class FakeModel:

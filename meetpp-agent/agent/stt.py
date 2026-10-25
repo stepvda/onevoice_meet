@@ -9,8 +9,16 @@ the session transcript.
 
 Filters: Whisper's own no-speech rule (no_speech_prob > 0.6 AND
 avg_logprob < −1.0; faster-whisper applies it internally and returns no
-segment, we re-check per segment) and a full-utterance hallucination
-blocklist. Every drop carries a reason; the caller logs and counts it.
+segment, we re-check per segment), a full-utterance hallucination
+blocklist, and a loop guard: when every fallback temperature fails the
+compression-ratio check faster-whisper still returns the looping text, so a
+repetition loop is cut where it starts (dropped if nothing is left), and a
+text with more words than the audio can hold is dropped. Every drop carries
+a reason; the caller logs and counts it.
+
+The prompt's transcript tail is cut before any loop too: one looping
+utterance in the prompt makes the next utterance (any speaker) loop the same
+way (2026-10-25: "ive,ive,ive" for 17 minutes, all three speakers).
 """
 from __future__ import annotations
 
@@ -19,6 +27,7 @@ import re
 import threading
 import time
 import unicodedata
+import zlib
 from dataclasses import dataclass
 from typing import Callable
 
@@ -44,6 +53,13 @@ TOKENS_MAX = 200  # prompt (<= 224) + new tokens must stay within Whisper's 448
 
 def max_new_tokens(audio_s: float) -> int:
     return max(TOKENS_BASE, min(TOKENS_MAX, int(TOKENS_BASE + TOKENS_PER_SECOND * audio_s)))
+
+
+# Fast speech is ~4-6 words/s. More words than this fit the audio only when
+# Whisper loops or replays its prompt (names from the glossary, an earlier
+# sentence) over a short blip.
+TOO_FAST_WORDS_BASE = 2
+TOO_FAST_WORDS_PER_SECOND = 7.0
 
 # ─── filters ───────────────────────────────────────────────────────────────
 
@@ -130,6 +146,50 @@ def blocklist_match(text: str) -> str | None:
     return None
 
 
+_WORD_RE = re.compile(r"[\w']+", re.UNICODE)  # "ive,ive,ive" is three words
+_LOOP_TRAILING = " \t\r\n,;:-–—"
+# n-gram length → back-to-back copies that make a loop. 1–2-word units need
+# 8 so that emphasis ("no, no, no, no") is not flagged.
+LOOP_REPEATS: dict[int, int] = {1: 8, 2: 8, **{n: 4 for n in range(3, 11)}}
+
+
+def repetition_start(text: str) -> int | None:
+    """Character offset where the earliest repetition loop starts, else None."""
+    spans = [(m.start(), m.group(0).lower()) for m in _WORD_RE.finditer(text or "")]
+    words = [w for _, w in spans]
+    for i in range(len(words)):
+        for n, reps in LOOP_REPEATS.items():
+            if i + n * reps > len(words):
+                continue
+            gram = words[i : i + n]
+            if all(words[i + k * n : i + (k + 1) * n] == gram for k in range(1, reps)):
+                return spans[i][0]
+    return None
+
+
+def has_repetition_loop(text: str) -> bool:
+    return repetition_start(text) is not None
+
+
+def cut_repetition(text: str) -> str:
+    """``text`` up to where a repetition loop starts (unchanged if none)."""
+    start = repetition_start(text)
+    return text if start is None else text[:start].rstrip(_LOOP_TRAILING)
+
+
+def compression_ratio(text: str) -> float:
+    raw = (text or "").encode("utf-8")
+    if not raw:
+        return 0.0
+    return len(raw) / len(zlib.compress(raw))
+
+
+def too_fast(text: str, audio_s: float) -> bool:
+    if audio_s <= 0:
+        return False
+    return len(_WORD_RE.findall(text)) > TOO_FAST_WORDS_BASE + TOO_FAST_WORDS_PER_SECOND * audio_s
+
+
 def whisper_should_drop(
     no_speech_prob: float | None,
     avg_logprob: float | None,
@@ -156,7 +216,7 @@ def build_prompt(glossary: str, transcript: str, tail_chars: int = PROMPT_TAIL_C
     g = _SPACE_RE.sub(" ", glossary or "").strip()
     if len(g) > GLOSSARY_MAX_CHARS:
         g = g[:GLOSSARY_MAX_CHARS].rsplit(" ", 1)[0]
-    t = tail_text(transcript, tail_chars)
+    t = cut_repetition(tail_text(transcript, tail_chars))
     prompt = f"{g} {t}".strip()
     return prompt or None
 
@@ -294,9 +354,16 @@ class STTEngine:
         avg_lp = float(np.mean([s.avg_logprob for s in kept]))
         ns = float(max(s.no_speech_prob for s in kept))
         cr = float(max(getattr(s, "compression_ratio", 0.0) or 0.0 for s in kept))
+        scores = dict(avg_logprob=avg_lp, no_speech_prob=ns, **base)
         if not normalize(text):
-            return STTResult(dropped="empty", detail=repr(text), avg_logprob=avg_lp, no_speech_prob=ns, **base)
+            return STTResult(dropped="empty", detail=repr(text), **scores)
+        raw, text = text, cut_repetition(text)
+        if not normalize(text) or (len(text) >= 120 and compression_ratio(text) > COMPRESSION_RATIO_THRESHOLD):
+            return STTResult(dropped="repetition", detail=raw, **scores)
+        if too_fast(text, audio_s):
+            return STTResult(dropped="too_fast", detail=text, **scores)
         hit = blocklist_match(text)
         if hit:
-            return STTResult(dropped="hallucination", detail=text, avg_logprob=avg_lp, no_speech_prob=ns, **base)
-        return STTResult(text=text, avg_logprob=avg_lp, no_speech_prob=ns, compression_ratio=cr, **base)
+            return STTResult(dropped="hallucination", detail=text, **scores)
+        detail = f"repetition cut from {raw[len(text):].lstrip(_LOOP_TRAILING)}" if text != raw else ""
+        return STTResult(text=text, detail=detail, compression_ratio=cr, **scores)
