@@ -13,7 +13,7 @@ import pytest
 import soundfile as sf
 from fastapi.testclient import TestClient
 
-from conftest import TEST_SECRET, FakeSynthesizer, FakeTranscriber, make_settings, tone_wav
+from conftest import TEST_SECRET, FakeSynthesizer, FakeTranscriber, make_settings, tone, tone_wav
 from meetpp_speech.app import create_app
 from meetpp_speech.auth import ReplayGuard, request_target, sign, signed_headers, verify
 
@@ -94,7 +94,7 @@ def test_replay_guard_remembers_for_two_windows():
 
 # --------------------------------------------------------------------------- auth via HTTP
 def test_transcribe_accepts_valid_signature():
-    body = tone_wav(1.5)
+    body = tone(1.5)
     t = FakeTranscriber()
     with client_for(t) as c:
         r = signed_post(c, "/transcribe?language=en&prompt=Meeting%20of%20Witysk", body,
@@ -110,7 +110,7 @@ def test_transcribe_accepts_valid_signature():
 @pytest.mark.parametrize("case", ["bad_sig", "stale_ts", "future_ts", "no_headers", "tampered", "wrong_secret",
                                   "prompt_changed", "query_added", "other_path", "v1_signature"])
 def test_transcribe_rejects(case):
-    body = tone_wav(1.0)
+    body = tone(1.0)
     ts = int(time.time())
     target = "/transcribe?language=en&prompt=Meeting"
     url = target
@@ -146,7 +146,7 @@ def test_transcribe_rejects(case):
 
 
 def test_replayed_request_is_rejected():
-    body = tone_wav(1.0)
+    body = tone(1.0)
     headers = signed_headers(TEST_SECRET, "POST", "/transcribe?language=en", body)
     t = FakeTranscriber()
     with client_for(t) as c:
@@ -190,8 +190,8 @@ def _post_audio(c, body: bytes, query: str = ""):
 def test_prompt_and_language_reach_the_model():
     t = FakeTranscriber()
     with client_for(t) as c:
-        assert _post_audio(c, tone_wav(1.0), "?language=fr&prompt=" + "x" * 700).status_code == 200
-        assert _post_audio(c, tone_wav(1.0), "?language=xx").status_code == 422
+        assert _post_audio(c, tone(1.0), "?language=fr&prompt=" + "x" * 700).status_code == 200
+        assert _post_audio(c, tone(1.0), "?language=xx").status_code == 422
     dur, lang, prompt = t.calls[0]
     assert lang == "fr" and len(prompt) == 600  # tail kept, contract <= 600
 
@@ -199,7 +199,7 @@ def test_prompt_and_language_reach_the_model():
 def test_repetition_is_flagged_and_truncated():
     t = FakeTranscriber("We move to the budget. I'm going to say " + "I'm going to say " * 10)
     with client_for(t) as c:
-        j = _post_audio(c, tone_wav(2.0)).json()
+        j = _post_audio(c, tone(2.0)).json()
     assert j["repetition"] is True
     assert j["text"] == "We move to the budget."
     assert j["text_raw"].startswith("We move to the budget. I'm going")
@@ -210,9 +210,19 @@ def test_undecodable_audio_is_415():
         assert _post_audio(c, b"garbage" * 50).status_code == 415
 
 
+def test_only_ogg_opus_reaches_the_decoder():
+    """WAV, FLAC and Ogg/Vorbis are refused unread, even signed (One Voice Mail D-0743)."""
+    t = FakeTranscriber()
+    with client_for(t) as c:
+        for body in (tone_wav(1.0), tone(1.0, 16000, "FLAC", "PCM_16"), tone(1.0, 44100, "OGG", "VORBIS")):
+            r = _post_audio(c, body)
+            assert r.status_code == 415 and "Ogg/Opus" in r.text
+        assert _post_audio(c, tone(1.0)).status_code == 200
+
+
 def test_too_long_audio_is_413():
     with client_for(max_audio_s=2.0) as c:
-        assert _post_audio(c, tone_wav(3.0)).status_code == 413
+        assert _post_audio(c, tone(3.0)).status_code == 413
 
 
 def test_body_over_4mb_is_413_before_decoding(monkeypatch):
@@ -248,7 +258,7 @@ async def test_decoding_runs_at_most_two_at_a_time(monkeypatch):
 
     monkeypatch.setattr(app_mod, "decode_to_16k_mono", slow_decode)
     app = create_app(make_settings(max_parallel=8, queue_max_s=1000), FakeTranscriber(), FakeSynthesizer())
-    body = tone_wav(1.0)
+    body = tone(1.0)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
             async with anyio.create_task_group() as tg:
@@ -260,7 +270,7 @@ async def test_decoding_runs_at_most_two_at_a_time(monkeypatch):
 def test_tiny_audio_skips_model():
     t = FakeTranscriber()
     with client_for(t) as c:
-        j = _post_audio(c, tone_wav(0.05)).json()
+        j = _post_audio(c, tone(0.05)).json()
     assert j["text"] == "" and t.calls == []
 
 
@@ -270,7 +280,7 @@ async def test_flood_gets_503_when_more_than_30s_waiting():
     """2 run at once; 30 s of audio may wait; the rest is rejected with 503."""
     slow = FakeTranscriber(delay=0.6)
     app = create_app(make_settings(max_parallel=2, queue_max_s=30.0), slow, FakeSynthesizer())
-    body = tone_wav(10.0)  # 10 s utterances: 2 running + 3 waiting (30 s) fit; the rest is refused
+    body = tone(10.0)  # 10 s utterances: 2 running + 3 waiting (30 s) fit; the rest is refused
     results: list[int] = []
 
     async with app.router.lifespan_context(app):
@@ -320,7 +330,7 @@ async def test_parallelism_is_capped_at_two():
             return super().transcribe(audio, language, prompt)
 
     app = create_app(make_settings(max_parallel=2, queue_max_s=1000), Probe(), FakeSynthesizer())
-    body = tone_wav(1.0)
+    body = tone(1.0)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
             async with anyio.create_task_group() as tg:

@@ -29,11 +29,13 @@ accepted (replay; a retry must be signed again) gets **401**.
 
 | Endpoint | Request | Response |
 |---|---|---|
-| `POST /transcribe?language=en&prompt=…` | body = `audio/ogg` (Opus) or `audio/wav` (also FLAC/AIFF) bytes | `{text, avg_logprob, duration_s, rtf, model, repetition}` + extras below |
+| `POST /transcribe?language=en&prompt=…` | body = `audio/ogg` (Opus) bytes, nothing else | `{text, avg_logprob, duration_s, rtf, model, repetition}` + extras below |
 | `POST /tts` | JSON `{text, voice:"am_michael", format:"ogg"}` (`format` `ogg`/`wav`, optional `speed` 0.5–2) | `audio/ogg` (Opus) bytes; `audio/wav` if Opus encoding is unavailable or `format:"wav"` |
 | `GET /health` | no auth | `{ok, model:"large-v3-turbo", tts:"kokoro"\|"off", queue, busy, rtf_p50, …}` |
 
 `/transcribe` details:
+- Only Ogg/Opus is accepted, as meetpp-agent sends: any other body (WAV, FLAC, AIFF, Ogg/Vorbis)
+  gets 415 before libsndfile parses it, so only its Opus reader faces what arrives from turn.
 - Audio is decoded to 16 kHz mono float32 and passed to mlx-whisper as an array. Decoding uses
   `language` (default `en`) and `initial_prompt = prompt`; only the last 600 characters of the
   prompt are kept. Temperature fallback is 0.0 → 0.2 → 0.4 (on compression ratio > 2.4 or
@@ -45,7 +47,7 @@ accepted (replay; a retry must be signed again) gets **401**.
   (queue wait), and `text_raw`/`repetition_ngram`/`repetition_count` when a loop is found.
 - `avg_logprob` is `null` when Whisper found no speech; `text` is then `""`.
 - Errors: 401 (auth), 413 (body > 4 MB or audio > 300 s, checked from the header before decoding),
-  415 (undecodable audio, more than 2 channels or a sample rate above 96 kHz),
+  415 (not Ogg/Opus, undecodable, or more than 2 channels),
   422 (unknown language), 503 + `Retry-After: 2` (queue full), 500 (model failure).
 
 Concurrency: at most **2 transcriptions run at once**, each in a worker thread.
@@ -125,6 +127,23 @@ service retries the bind every 5 s before it loads any model.
 | `KOKORO_THREADS` | `4` | onnxruntime threads for TTS |
 | `MEETPP_SPEECH_LOG_LEVEL` | `INFO` | |
 
+## As its own service user (production)
+
+`install.sh --launchd` runs the service as the desktop user, whose files, keys and Keychain it can
+reach. In production it runs as `_meetpp` instead (One Voice Mail D-0743): the audio it decodes
+comes from turn, so a decoder bug must not hand turn the owner's account.
+
+```bash
+sudo ./install-daemon.sh        # from this folder, after install.sh has built ~/meetpp-speech
+```
+
+It creates `_meetpp`, copies the code, `.venv`, models, Whisper weights and env file to
+`/opt/meetpp-speech` (read-only to the service; its HOME, temporary files and log are in
+`/opt/meetpp-speech/var`), swaps the LaunchAgent for the LaunchDaemon `org.witysk.meetpp-speech`,
+and waits for `/health`. If the daemon does not come up warmed within three minutes, the LaunchAgent
+comes back. Run it again after changing the code or the env file. Status and log:
+`sudo launchctl print system/org.witysk.meetpp-speech`, `/opt/meetpp-speech/var/log/meetpp-speech.log`.
+
 ## Operations
 
 ```bash
@@ -152,15 +171,9 @@ rm -rf ~/.cache/huggingface/hub/models--mlx-community--whisper-large-v3-turbo
 ## Network and firewall
 
 The service binds to `10.88.0.2` only, so it is reachable only through the WireGuard tunnel. Every
-request must also carry a valid HMAC. If the Mac's WireGuard peer for turn has
-`AllowedIPs = 10.88.0.1/32`, only turn can send traffic into the tunnel. To enforce
-"port 9310 only from 10.88.0.1" at the packet level as well, an administrator can add a pf anchor:
-
-```
-# /etc/pf.anchors/org.witysk.meetpp-speech   (then: anchor + load anchor lines in /etc/pf.conf, sudo pfctl -f /etc/pf.conf -e)
-pass  in quick proto tcp from 10.88.0.1 to 10.88.0.2 port 9310
-block in quick proto tcp to 10.88.0.2 port 9310
-```
+request must also carry a valid HMAC. The Mac's pf anchor for the tunnel (One Voice Mail,
+`infra/pf/onevoice-mail.anchor`) lets turn (`10.88.0.1`) reach port 9310 and the mail edge ports
+only; on turn, only Meet's containers may open connections to 9310 (`infra/edge/ufw-after.rules`).
 
 If the macOS Application Firewall is on, allow incoming connections for the venv's Python
 (`.venv/bin/python` resolves to `~/.local/share/uv/python/cpython-3.12*/bin/python3.12`). Then

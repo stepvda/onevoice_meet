@@ -9,7 +9,8 @@ ENV_FILE="${MEETPP_SPEECH_ENV_FILE:-$HOME/.config/meetpp-speech/env}"
 if [ -f "$ENV_FILE" ]; then
   perms="$(stat -f '%Lp' "$ENV_FILE")"
   case "$perms" in
-    600|400) ;;
+    # 640/440: install-daemon.sh's root-owned copy, readable by the _meetpp group only.
+    600|400|640|440) ;;
     *) echo "WARNING: $ENV_FILE has mode $perms; run: chmod 600 $ENV_FILE" >&2 ;;
   esac
   set -a; . "$ENV_FILE"; set +a
