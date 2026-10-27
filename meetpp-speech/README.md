@@ -98,8 +98,9 @@ grep MEETPP_SPEECH_SECRET ~/.config/meetpp-speech/env
 #    turn: MEETPP_SPEECH_URL=http://10.88.0.2:9310  MEETPP_SPEECH_SECRET=<same value>
 
 # 4. Check it (ready ~10-20 s after load):
-curl -s http://10.88.0.2:9310/health          # on the Mac
-ssh turn 'curl -s http://10.88.0.2:9310/health'   # from turn (and from inside the agent container)
+# The Mac cannot ask its own tunnel address (10.88.0.2 routes out of utun into WireGuard), and on
+# turn only Meet's containers may open connections to it (One Voice Mail runbook 10 §E):
+ssh turn 'docker exec meet-meetpp-agent-1 python3 -c "import urllib.request; print(urllib.request.urlopen(\"http://10.88.0.2:9310/health\").read())"'
 
 # 5. Optional: run the test-suite on the Mac (starts its own instance on a free 127.0.0.1 port)
 ./install.sh --dev && .venv/bin/python -m pytest -q
@@ -140,7 +141,7 @@ sudo ./install-daemon.sh        # from this folder, after install.sh has built ~
 It creates `_meetpp`, copies the code, `.venv`, models, Whisper weights and env file to
 `/opt/meetpp-speech` (read-only to the service; its HOME, temporary files and log are in
 `/opt/meetpp-speech/var`), swaps the LaunchAgent for the LaunchDaemon `org.witysk.meetpp-speech`,
-and waits for `/health`. If the daemon does not come up warmed within three minutes, the LaunchAgent
+and waits for its log to say the models are warmed up. If that does not happen within three minutes, the LaunchAgent
 comes back. Run it again after changing the code or the env file. Status and log:
 `sudo launchctl print system/org.witysk.meetpp-speech`, `/opt/meetpp-speech/var/log/meetpp-speech.log`.
 
@@ -177,7 +178,7 @@ only; on turn, only Meet's containers may open connections to 9310 (`infra/edge/
 
 If the macOS Application Firewall is on, allow incoming connections for the venv's Python
 (`.venv/bin/python` resolves to `~/.local/share/uv/python/cpython-3.12*/bin/python3.12`). Then
-check from turn with `curl http://10.88.0.2:9310/health`.
+check from meetpp-agent on turn as above.
 
 ## Calling it by hand (curl + openssl)
 

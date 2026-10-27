@@ -66,18 +66,55 @@ mkdir -p "$ROOT/app" "$ROOT/hf/hub" "$ROOT/etc" "$ROOT/var/log" "$ROOT/var/tmp"
 rsync -a --delete --exclude .venv --exclude models --exclude tests --exclude __pycache__ --exclude .pytest_cache --exclude .DS_Store "$HERE/" "$ROOT/app/"
 rsync -a --delete "$FROM/.venv/" "$ROOT/app/.venv/"
 rsync -a --delete "$FROM/models/" "$ROOT/app/models/"
-rsync -a --delete "$OWNER_HOME/.cache/huggingface/hub/$MODEL_CACHE/" "$ROOT/hf/hub/$MODEL_CACHE/"
-install -m 640 -o root -g "$SVC" "$ENV_SRC" "$ROOT/etc/env"
+SRC_HUB="$(cd "$OWNER_HOME/.cache/huggingface/hub" && pwd -P)"
+rsync -a --delete "$SRC_HUB/$MODEL_CACHE/" "$ROOT/hf/hub/$MODEL_CACHE/"
+# The weights may live in the cache's store shared by every model (hub/blobs/<xx>/<sha>),
+# linked from the model's own blobs: copy what those links point to, at the same place.
+find "$SRC_HUB/$MODEL_CACHE/blobs" -type l | while read -r link; do
+  dest="$(readlink "$link")"
+  target="$(cd "$(dirname "$link")" && cd "$(dirname "$dest")" && pwd -P)/$(basename "$dest")"
+  case "$target" in
+    "$SRC_HUB"/*) rel="${target#"$SRC_HUB"/}" ;;
+    *) die "a Whisper file lives outside $SRC_HUB: $target" ;;
+  esac
+  [ -f "$target" ] || die "$link points to a missing file ($target)"
+  mkdir -p "$ROOT/hf/hub/$(dirname "$rel")"
+  rsync -a "$target" "$ROOT/hf/hub/$rel"
+done
+# install.sh writes the Kokoro paths into the env file, inside the owner's folder, which
+# _meetpp cannot read: point them (and any other path there) at this copy instead.
+sed -e "s#$FROM/#$ROOT/app/#g" -e "s#$OWNER_HOME/.cache/huggingface#$ROOT/hf#g" "$ENV_SRC" > "$ROOT/etc/env.new"
+left="$(grep -vE '^[[:space:]]*#' "$ROOT/etc/env.new" | grep -F "$OWNER_HOME" | cut -d= -f1 | paste -sd' ' - || true)"
+if [ -n "$left" ]; then
+  rm -f "$ROOT/etc/env.new"
+  die "the env file still names files in $OWNER_HOME ($left): move them into $FROM or $ROOT and rerun"
+fi
+install -m 640 -o root -g "$SVC" "$ROOT/etc/env.new" "$ROOT/etc/env"
+rm -f "$ROOT/etc/env.new"
 chown -R root:wheel "$ROOT/app" "$ROOT/hf"
 chmod -R go-w,a+rX "$ROOT/app" "$ROOT/hf"
 chown root:wheel "$ROOT" "$ROOT/etc"
 chmod 755 "$ROOT" "$ROOT/etc"
 chown -R "$SVC:$SVC" "$ROOT/var"
 chmod 700 "$ROOT/var"
-# The venv's python is a link to Homebrew's; check that the service user can run it and load everything.
-(cd "$ROOT/app" && sudo -u "$SVC" env HOME="$ROOT/var" HF_HOME="$ROOT/hf" PYTHONDONTWRITEBYTECODE=1 \
-  "$ROOT/app/.venv/bin/python" -c 'import meetpp_speech.app, mlx_whisper, kokoro_onnx, soundfile') ||
-  die "$SVC cannot load the service's Python packages"
+# Before anything stops: as _meetpp, with the daemon's settings, the packages load and every
+# file the settings name can be read (the venv's python is a link to Homebrew's).
+sudo -u "$SVC" env -i HOME="$ROOT/var" HF_HOME="$ROOT/hf" PYTHONDONTWRITEBYTECODE=1 PATH=/usr/bin:/bin /bin/bash -c '
+  set -euo pipefail
+  set -a; . "$1/etc/env"; set +a
+  cd "$1/app"
+  "$1/app/.venv/bin/python" - <<"PY"
+import meetpp_speech.app, mlx_whisper, kokoro_onnx, soundfile  # noqa: F401
+from huggingface_hub import snapshot_download
+from meetpp_speech.config import Settings
+s = Settings.from_env()
+for path in (s.kokoro_model, s.kokoro_voices):
+    with open(path, "rb"):
+        pass
+snapshot_download(s.model, local_files_only=True)
+print(f"{s.bind}:{s.port}, {s.model_name}, Kokoro {s.kokoro_model}")
+PY
+' check "$ROOT" || die "$SVC cannot load the service or read its files with $ROOT/etc/env (the LaunchAgent still runs)"
 
 say "3/5 The LaunchDaemon"
 cat > "$PLIST" <<EOF
@@ -121,7 +158,10 @@ plutil -lint "$PLIST" >/dev/null
 say "4/5 Switch from the LaunchAgent to the daemon"
 bind="$(sed -n 's/^MEETPP_SPEECH_BIND=//p' "$ROOT/etc/env" | tr -d "\"' ")"
 port="$(sed -n 's/^MEETPP_SPEECH_PORT=//p' "$ROOT/etc/env" | tr -d "\"' ")"
-health="http://${bind:-127.0.0.1}:${port:-9310}/health"
+# The Mac cannot ask its own tunnel address (10.88.0.2 routes out of utun into WireGuard), so
+# readiness is the service's own log line, written once both models are warmed up.
+log="$ROOT/var/log/meetpp-speech.log"
+seen="$( [ -f "$log" ] && wc -l < "$log" | tr -d ' ' || echo 0)"
 launchctl bootout "gui/$OWNER_UID/$LABEL" 2>/dev/null || true
 [ -f "$AGENT" ] && mv "$AGENT" "$AGENT.disabled-by-install-daemon"
 launchctl bootout "system/$LABEL" 2>/dev/null || true
@@ -139,7 +179,9 @@ rollback() {
 }
 ok=false
 for _ in $(seq 1 90); do
-  if curl -fsS -m 2 "$health" 2>/dev/null | grep -q '"ok":true'; then ok=true; break; fi
+  new="$(tail -n +"$((seen + 1))" "$log" 2>/dev/null || true)"
+  if grep -q 'Application startup complete' <<<"$new"; then ok=true; break; fi
+  grep -q 'Application startup failed' <<<"$new" && break
   sleep 2
 done
 [ "$ok" = true ] || rollback
@@ -149,6 +191,7 @@ pid="$(lsof -nP -t -iTCP:"${port:-9310}" -sTCP:LISTEN | head -1)"
 user="$(ps -o user= -p "$pid" | tr -d ' ')"
 echo "listening on ${bind:-127.0.0.1}:${port:-9310} as $user (pid $pid)"
 [ "$user" = "$SVC" ] || rollback
-curl -fsS -m 2 "$health"
+grep -E 'Kokoro loaded|Whisper .* ready' <<<"$new" | tail -2
 echo
 echo "Done. The old LaunchAgent is kept as $AGENT.disabled-by-install-daemon; $FROM is no longer used."
+echo "It answers only through the tunnel, to Meet's containers on turn: check from meetpp-agent (One Voice Mail runbook 10 §E)."
