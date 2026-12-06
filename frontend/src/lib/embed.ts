@@ -102,13 +102,25 @@ export interface EmbedEnv {
 
 const OFF: EmbedSnapshot = { status: "off", parent: null, user: null, theme: null, initialised: false };
 
-/** `value` as an http(s) origin, or null. */
+/**
+ * Mail Desktop shows Mail from its own `ovm-app://local` pages (One Voice Mail,
+ * packages/shared/src/desktop.ts), so that is the parent origin Meet sees there.
+ */
+const DESKTOP_PARENT_PROTOCOL = "ovm-app:";
+
+/** `value` as an http(s) origin or a Mail Desktop origin (`ovm-app://<host>`), or null. */
 export function normaliseOrigin(value: unknown): string | null {
   if (typeof value !== "string" || !value) return null;
   try {
     const u = new URL(value);
-    if (u.protocol !== "https:" && u.protocol !== "http:") return null;
-    return u.origin;
+    if (u.protocol === "https:" || u.protocol === "http:") return u.origin;
+    // URL.origin is "null" for a scheme the browser does not know as standard,
+    // so the Desktop origin is built from its parts. Only Mail Desktop registers
+    // ovm-app as a standard scheme; any other page has an opaque origin, which
+    // never equals this string in a MessageEvent, and the parent must still be
+    // on the server's allowlist (EMBED_PARENT_ORIGINS).
+    if (u.protocol === DESKTOP_PARENT_PROTOCOL && u.host) return `${u.protocol}//${u.host}`;
+    return null;
   } catch {
     return null;
   }

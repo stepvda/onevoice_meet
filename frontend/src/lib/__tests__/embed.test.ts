@@ -154,6 +154,31 @@ describe("embed mode detection and the parent allowlist", () => {
     expect(normaliseOrigin("not a url")).toBeNull();
     expect(normaliseOrigin(42)).toBeNull();
   });
+
+  it("accepts Mail Desktop's ovm-app origin and no other custom scheme", () => {
+    expect(normaliseOrigin("ovm-app://local")).toBe("ovm-app://local");
+    expect(normaliseOrigin("ovm-app://local/meet?x=1")).toBe("ovm-app://local");
+    expect(normaliseOrigin("ovm-app:local")).toBeNull();
+    expect(normaliseOrigin("other-app://local")).toBeNull();
+    expect(normaliseOrigin("file:///etc/passwd")).toBeNull();
+  });
+
+  it("embeds in Mail Desktop when the server allows its origin", async () => {
+    const DESKTOP = "ovm-app://local";
+    const s = await started({ href: `${MEET}/?embed=ovm&parent=${encodeURIComponent(DESKTOP)}`, allow: [MAIL, DESKTOP] });
+    expect(s.c.getSnapshot().status).toBe("on");
+    expect(s.sent("meet:ready")[0]).toEqual({ message: { ovm: 1, type: "meet:ready" }, targetOrigin: DESKTOP });
+    s.deliver(init({ token: "from-mail-web" }), MAIL);
+    expect(s.c.getToken()).toBeNull();
+    s.deliver(init(), DESKTOP);
+    expect(s.c.getToken()).toBe("tok-1");
+  });
+
+  it("stays off in Mail Desktop when the server does not list its origin", async () => {
+    const s = setup({ href: `${MEET}/?embed=ovm&parent=${encodeURIComponent("ovm-app://local")}`, allow: [MAIL] });
+    s.c.detect();
+    expect(await s.c.start()).toBe("off");
+  });
 });
 
 describe("message validation", () => {

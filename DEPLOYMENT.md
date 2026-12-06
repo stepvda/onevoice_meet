@@ -465,9 +465,12 @@ once and give the same value to Mail as `MEET_WEBHOOK_SECRET`):
 MAIL_ISSUER=https://mail.witysk.org
 MAIL_WEBHOOK_URL=https://mail.witysk.org/api/meet/webhook
 MAIL_WEBHOOK_SECRET=<openssl rand -hex 32, shared with Mail>
-EMBED_PARENT_ORIGINS=https://mail.witysk.org
-MEET_FRAME_ANCESTORS=https://mail.witysk.org
+EMBED_PARENT_ORIGINS=https://mail.witysk.org,ovm-app://local
+MEET_FRAME_ANCESTORS="https://mail.witysk.org ovm-app://local"
 ```
+
+`ovm-app://local` is Mail Desktop: it shows Mail from its own pages, so Meet's
+frame has that parent there. Without it in both lists Meet stays blank in the app.
 
 `MAIL_JWKS_URL` (default `<MAIL_ISSUER>/.well-known/jwks.json`) and
 `MAIL_AUDIENCE` (default `meet`) need no entry. Then `scripts/deploy.sh`: the
