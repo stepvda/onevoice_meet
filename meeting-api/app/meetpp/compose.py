@@ -534,6 +534,7 @@ async def reconcile_previous_actions(session_id: str) -> int:
             )
         except llm.LLMError as exc:
             log.info("MEETPP_RECONCILE sid=%s failed: %s", session.id, exc)
+            llm.note_skipped(session.id, "previous actions")
             return 0
         # The chair may have changed an action while the model read: re-read,
         # and leave alone what is now locked, changed or reported.
@@ -621,6 +622,7 @@ async def verify_closed_previous_actions(session_id: str) -> int:
             )
         except llm.LLMError as exc:
             log.info("MEETPP_VERIFY sid=%s failed, closures kept: %s", session.id, exc)
+            llm.note_skipped(session.id, "closed actions check")
             return 0
         confirmed = {
             c["ref"] for c in util.as_list(parsed.get("confirmed"))
@@ -704,6 +706,7 @@ async def verify_ai_decisions(session_id: str) -> int:
             )
         except llm.LLMError as exc:
             log.info("MEETPP_VERIFY sid=%s decisions not checked: %s", session.id, exc)
+            llm.note_skipped(session.id, "decisions check")
             return 0
         confirmed = {
             c["ref"] for c in util.as_list(parsed.get("confirmed"))
@@ -1011,6 +1014,7 @@ async def compose_final(session_id: str) -> dict:
                 )
             except llm.LLMError as exc:
                 log.warning("MEETPP_FINALISE sid=%s final composition fell back: %s", session.id, exc)
+                llm.note_skipped(session.id, "opening and adjournment")
                 llm_out = {}
         db.expire_all()
         session = db.get(MeetppSession, session_id)

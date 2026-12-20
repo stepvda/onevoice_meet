@@ -1400,6 +1400,20 @@ def _jobs(session: MeetppSession) -> dict:
     return jobs
 
 
+def reset_for_retry(jobs: dict, *, pending_too: bool = False) -> dict:
+    """Retry: the first failed (or interrupted) job runs again, and so does
+    every job after it, since each builds on the one before: recomposed
+    sections change the opening, the checks and the report (20 Dec 2026: a
+    retried composition left the final parts and the PDF from the failed run).
+    With pending_too a job that never ran counts as the first to run."""
+    redo = ("failed", "running", "pending") if pending_too else ("failed", "running")
+    first = next((i for i, name in enumerate(JOB_ORDER) if jobs[name].get("status") in redo), None)
+    if first is not None:
+        for name in JOB_ORDER[first:]:
+            jobs[name] = {"status": "pending"}
+    return jobs
+
+
 async def end_session(session_id: str) -> dict:
     """Close the live section and start the finalisation jobs (returns at once)."""
     db = SessionLocal()
@@ -1534,6 +1548,7 @@ def mark_absentees(db, session: MeetppSession) -> set[str]:
 
 
 async def _job_final(session_id: str) -> None:
+    llm.take_skipped(session_id)  # only this run's steps count
     db = SessionLocal()
     try:
         session = db.get(MeetppSession, session_id)
@@ -1549,7 +1564,16 @@ async def _job_final(session_id: str) -> None:
     # …and so must the decisions the AI recorded as taken.
     await compose.verify_ai_decisions(session_id)
     await compose.compose_final(session_id)
-    await _set_job(session_id, "final", status="done", error=None)
+    skipped = llm.take_skipped(session_id)
+    if skipped:
+        # The minutes are complete (fallback text, checks not made), but not
+        # as the AI would have made them: failed, so the chair can retry.
+        await _set_job(
+            session_id, "final", status="failed", skipped=skipped,
+            error=f"done without the AI ({', '.join(skipped)}): fallback text, not checked. Retry when the AI is back."[:300],
+        )
+        return
+    await _set_job(session_id, "final", status="done", error=None, skipped=[])
 
 
 async def _job_render(session_id: str) -> None:
@@ -1579,8 +1603,9 @@ _finalising: set[str] = set()
 
 
 async def run_finalisation(session_id: str, *, retry: bool = False) -> dict:
-    """Run every pending (or, on retry, failed) job in order; each failure is
-    recorded on its job and the session always reaches review."""
+    """Run every pending job in order (on retry also the first failed one
+    and every job after it); each failure is recorded on its job and the
+    session always reaches review."""
     if session_id in _finalising:
         return _job_status(session_id)
     _finalising.add(session_id)
@@ -1595,11 +1620,7 @@ async def _run_finalisation(session_id: str, *, retry: bool) -> dict:
         db = SessionLocal()
         try:
             session = db.get(MeetppSession, session_id)
-            jobs = _jobs(session)
-            for name in JOB_ORDER:
-                if jobs[name].get("status") in ("failed", "running"):
-                    jobs[name] = {"status": "pending"}
-            session.jobs_json = util.dumps(jobs)
+            session.jobs_json = util.dumps(reset_for_retry(_jobs(session)))
             db.commit()
         finally:
             db.close()

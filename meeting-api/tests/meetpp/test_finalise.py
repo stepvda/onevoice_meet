@@ -6,7 +6,7 @@ import asyncio
 
 from app.config import settings
 from app.db import SessionLocal
-from app.meetpp import compose, outline, runtime as rt, util
+from app.meetpp import compose, llm, outline, runtime as rt, util
 from app.meetpp.models import MeetppAttendee, MeetppMinute, MeetppSection, MeetppSession
 
 from .conftest import add_roster, drain, get, join, make_session, query, say, sids, start
@@ -18,6 +18,11 @@ SECTION_MD = (
     "an accurate record and no amendment was proposed by anyone present at the meeting.\n\n"
     "> **RESOLVED:** that the minutes of meeting #8 are approved."
 )
+
+
+# The AI's check of decision D-1 (FakeLLM's default {} is unusable, which
+# the final job reports as a step done without the AI).
+DECISION_CHECK = {"confirmed": [{"ref": "D-1", "quote": "Shall we approve the minutes of meeting 8? Agreed by both."}]}
 
 
 def _minute(sid, section_id=None, kind="section"):
@@ -151,6 +156,7 @@ async def test_finalisation_jobs_reach_review(fakes, monkeypatch):
     assert get(MeetppSection, ids["Approval of the minutes"]).status == "done"
     assert fakes.bus.last("session")["state"] == "finalising"
     fakes.llm.add("compose_section", {"markdown": SECTION_MD, "verify": []})
+    fakes.llm.add("compose_decisions", DECISION_CHECK)
     fakes.llm.add("compose_final", {"opening": "The chair opened the meeting with two of the three directors present.",
                                     "adjournment": "The chair closed the meeting.", "summary": ["Minutes approved."],
                                     "next_agenda": [{"title": "Rainwater tank", "body": "Quotes"}], "verify": ["EUR 1,300"]})
@@ -211,17 +217,82 @@ async def test_tier2_skipped_by_agent_and_compose_retry(fakes, monkeypatch):
     sid = await _meeting_with_decision(fakes)
     await rt.agent_status(sid, {"status": "listening", "tier2": "up", "final_pass": "skipped"})
     await rt.end_session(sid)
+    renders = _count_renders(monkeypatch)
     fakes.llm.add("compose_section", "bad", "bad")
+    fakes.llm.add("compose_decisions", DECISION_CHECK)
     fakes.llm.add("compose_final", {"opening": "Opened.", "adjournment": "Closed."})
     jobs = await rt.run_finalisation(sid)
     assert jobs["tier2"]["status"] == "skipped"
     assert jobs["compose"]["status"] == "failed" and jobs["final"]["status"] == "done"
-    assert get(MeetppSession, sid).status == "review"
-    # Retry re-runs the failed job only.
+    assert get(MeetppSession, sid).status == "review" and len(renders) == 1
+    # Retry re-runs the failed job and every job after it: the final parts
+    # and the report are made again from the recomposed sections.
     fakes.llm.add("compose_section", {"markdown": SECTION_MD})
+    fakes.llm.add("compose_decisions", DECISION_CHECK)
+    fakes.llm.add("compose_final", {"opening": "Opened again.", "adjournment": "Closed."})
     jobs = await rt.run_finalisation(sid, retry=True)
-    assert jobs["compose"]["status"] == "done" and jobs["tier2"]["status"] == "skipped"
+    assert {k: v["status"] for k, v in jobs.items()} == {"tier2": "skipped", "compose": "done", "final": "done", "render": "done"}
+    assert _minute(sid, kind="opening").narrative_md == "Opened again."
+    assert len(renders) == 2
     assert get(MeetppSession, sid).status == "review"
+
+
+async def test_final_job_fails_when_done_without_the_ai_and_retry_redoes_it(fakes, monkeypatch):
+    sid = await _meeting_with_decision(fakes)
+    fakes.agent.finalize_ok = False
+    await rt.end_session(sid)
+    renders = _count_renders(monkeypatch)
+    fakes.llm.add("compose_section", {"markdown": SECTION_MD})
+    fakes.llm.add("compose_decisions", llm.LLMCircuitOpen("LLM circuit open (compose)"))
+    fakes.llm.add("compose_final", llm.LLMCircuitOpen("LLM circuit open (compose)"))
+    jobs = await rt.run_finalisation(sid)
+    # The minutes are complete, with the fallback text, and the report is
+    # made; the final job says what went without the AI instead of "done".
+    assert get(MeetppSession, sid).status == "review"
+    assert jobs["compose"]["status"] == "done" and jobs["render"]["status"] == "done" and len(renders) == 1
+    assert jobs["final"]["status"] == "failed"
+    assert jobs["final"]["skipped"] == ["decisions check", "opening and adjournment"]
+    assert "decisions check, opening and adjournment" in jobs["final"]["error"] and "Retry" in jobs["final"]["error"]
+    assert _minute(sid, kind="opening").narrative_md.startswith("The meeting opened at")
+    # The AI is back: the retry redoes the final parts and the report.
+    fakes.llm.add("compose_decisions", DECISION_CHECK)
+    fakes.llm.add("compose_final", {"opening": "Opened.", "adjournment": "Closed."})
+    jobs = await rt.run_finalisation(sid, retry=True)
+    assert {k: v["status"] for k, v in jobs.items()} == {"tier2": "skipped", "compose": "done", "final": "done", "render": "done"}
+    assert jobs["final"]["error"] is None and jobs["final"]["skipped"] == []
+    assert _minute(sid, kind="opening").narrative_md == "Opened."
+    assert len(renders) == 2
+
+
+def test_retry_resets_the_first_failed_job_and_every_job_after_it():
+    def jobs(*states):
+        return {name: {"status": st, "error": "x"} for name, st in zip(rt.JOB_ORDER, states)}
+
+    def states(j):
+        return tuple(j[name]["status"] for name in rt.JOB_ORDER)
+
+    assert states(rt.reset_for_retry(jobs("skipped", "failed", "done", "done"))) == ("skipped", "pending", "pending", "pending")
+    assert states(rt.reset_for_retry(jobs("done", "done", "failed", "done"))) == ("done", "done", "pending", "pending")
+    assert states(rt.reset_for_retry(jobs("running", "done", "done", "done"))) == ("pending",) * 4
+    assert states(rt.reset_for_retry(jobs("done", "done", "done", "done"))) == ("done",) * 4
+    # The chair's retry in review also runs a job that never ran, and the rest.
+    assert states(rt.reset_for_retry(jobs("done", "pending", "done", "done"))) == ("done", "pending", "done", "done")
+    assert states(rt.reset_for_retry(jobs("done", "pending", "done", "done"), pending_too=True)) == ("done", "pending", "pending", "pending")
+    assert rt.reset_for_retry(jobs("done", "failed", "done", "done"))["compose"] == {"status": "pending"}
+
+
+def _count_renders(monkeypatch) -> list:
+    from app.meetpp import report
+
+    calls: list = []
+    real = report.render_meeting_report
+
+    def counting(data):
+        calls.append(data)
+        return real(data)
+
+    monkeypatch.setattr(report, "render_meeting_report", counting)
+    return calls
 
 
 async def test_finalisation_without_llm_never_sticks(fakes, monkeypatch):

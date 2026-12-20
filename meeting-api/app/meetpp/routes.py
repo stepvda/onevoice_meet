@@ -341,10 +341,7 @@ async def finalise(session_id: str, ctx: ChairContext = Depends(require_chair_se
     s = ctx.session
     if s.status not in ("finalising", "review", "published"):
         raise HTTPException(status_code=409, detail=f"cannot finalise from status {s.status}")
-    jobs = rt._jobs(s)
-    for name in rt.JOB_ORDER:
-        if jobs[name].get("status") in ("failed", "running") or (s.status != "finalising" and jobs[name].get("status") == "pending"):
-            jobs[name] = {"status": "pending"}
+    jobs = rt.reset_for_retry(rt._jobs(s), pending_too=s.status != "finalising")
     s.jobs_json = util.dumps(jobs)
     await _publish(db, s, ops.Changes(session=True))
     if s.status == "finalising":

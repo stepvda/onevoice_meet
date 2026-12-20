@@ -121,6 +121,23 @@ def forget(session_id: str) -> None:
     _tick_failing.pop(session_id, None)
 
 
+# Finalisation steps that went on without the AI (the call failed, the
+# circuit was open or the reply stayed unusable), per session: the final job
+# reports them instead of "done", so the chair sees the fallback text and can
+# retry (20 Dec 2026: a board meeting's minutes went out with the fallback
+# opening and unchecked decisions while every job said "done").
+_ai_skipped: dict[str, list[str]] = {}
+
+
+def note_skipped(session_id: str | None, step: str) -> None:
+    if session_id:
+        _ai_skipped.setdefault(session_id, []).append(step)
+
+
+def take_skipped(session_id: str) -> list[str]:
+    return _ai_skipped.pop(session_id, [])
+
+
 def llm_configured() -> bool:
     return bool(settings.llm_api_key)
 
