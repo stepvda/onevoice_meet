@@ -7,6 +7,10 @@
     # The :80 redirect listener stays plain (caddy-l4 forwards it without the
     # PROXY header).
     servers :443 {
+        # TCP only: the edge forwards TCP and the firewall opens 443/tcp, so
+        # an h3 advertisement (alt-svc) only sent browsers to a blocked
+        # UDP port first (923 dropped QUIC packets on 20 Dec 2026).
+        protocols h1 h2
         listener_wrappers {
             proxy_protocol {
                 allow 127.0.0.1/32 172.16.0.0/12
@@ -24,7 +28,7 @@
 # against EMBED_PARENT_ORIGINS). No X-Frame-Options here: it cannot name an
 # allowed origin, and browsers that honour frame-ancestors ignore it anyway.
 (spa_headers) {
-    header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob: https://cdn.jsdelivr.net https://www.paypal.com https://www.paypalobjects.com; style-src 'self' 'unsafe-inline' https://www.paypalobjects.com; img-src 'self' data: blob: https://storage.googleapis.com https://www.paypal.com https://www.paypalobjects.com https://t.paypal.com; media-src 'self' blob:; connect-src 'self' wss://meet.witysk.org https://one.witysk.org https://cdn.jsdelivr.net https://storage.googleapis.com https://www.paypal.com https://api-m.paypal.com https://api-m.sandbox.paypal.com https://www.sandbox.paypal.com https://t.paypal.com; frame-src https://one.witysk.org https://www.paypal.com https://www.sandbox.paypal.com; worker-src 'self' blob:; frame-ancestors 'self' {$MEET_FRAME_ANCESTORS:https://mail.witysk.org}; base-uri 'self'; form-action 'self'"
+    header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob: https://cdn.jsdelivr.net https://www.paypal.com https://www.paypalobjects.com; style-src 'self' 'unsafe-inline' https://www.paypalobjects.com; img-src 'self' data: blob: https://storage.googleapis.com https://www.paypal.com https://www.paypalobjects.com https://t.paypal.com; media-src 'self' blob:; connect-src 'self' wss://meet.witysk.org https://one.witysk.org https://cdn.jsdelivr.net https://storage.googleapis.com https://www.paypal.com https://api-m.paypal.com https://api-m.sandbox.paypal.com https://www.sandbox.paypal.com https://t.paypal.com; frame-src https://one.witysk.org https://www.paypal.com https://www.sandbox.paypal.com; worker-src 'self' blob:; frame-ancestors 'self' {$MEET_FRAME_ANCESTORS:https://mail.witysk.org}; base-uri 'self'; form-action 'self'; report-uri https://csp-report.witysk.org/report; report-to csp-endpoint"
 }
 
 meet.witysk.org {
@@ -87,7 +91,7 @@ meet.witysk.org {
     # from arbitrary third-party sites. X-Frame-Options is intentionally
     # omitted; CSP uses frame-ancestors * to allow cross-origin embedding.
     handle /public/* {
-        header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob: https://cdn.jsdelivr.net https://www.paypal.com https://www.paypalobjects.com; style-src 'self' 'unsafe-inline' https://www.paypalobjects.com; img-src 'self' data: blob: https://storage.googleapis.com https://www.paypal.com https://www.paypalobjects.com https://t.paypal.com; media-src 'self' blob:; connect-src 'self' wss://meet.witysk.org https://one.witysk.org https://cdn.jsdelivr.net https://storage.googleapis.com https://www.paypal.com https://api-m.paypal.com https://api-m.sandbox.paypal.com https://www.sandbox.paypal.com https://t.paypal.com; frame-src https://one.witysk.org https://www.paypal.com https://www.sandbox.paypal.com; worker-src 'self' blob:; frame-ancestors *; base-uri 'self'; form-action 'self'"
+        header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob: https://cdn.jsdelivr.net https://www.paypal.com https://www.paypalobjects.com; style-src 'self' 'unsafe-inline' https://www.paypalobjects.com; img-src 'self' data: blob: https://storage.googleapis.com https://www.paypal.com https://www.paypalobjects.com https://t.paypal.com; media-src 'self' blob:; connect-src 'self' wss://meet.witysk.org https://one.witysk.org https://cdn.jsdelivr.net https://storage.googleapis.com https://www.paypal.com https://api-m.paypal.com https://api-m.sandbox.paypal.com https://www.sandbox.paypal.com https://t.paypal.com; frame-src https://one.witysk.org https://www.paypal.com https://www.sandbox.paypal.com; worker-src 'self' blob:; frame-ancestors *; base-uri 'self'; form-action 'self'; report-uri https://csp-report.witysk.org/report; report-to csp-endpoint"
         root * /srv/frontend
         try_files {path} /index.html
         file_server
