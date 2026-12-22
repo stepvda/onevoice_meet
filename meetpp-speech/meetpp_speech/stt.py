@@ -62,8 +62,12 @@ class Transcriber:
             "peak_mb": round(mx.get_peak_memory() / 1e6, 1),
         }
 
-    def transcribe(self, audio: np.ndarray, language: str = "en", prompt: str | None = None) -> dict[str, Any]:
-        """Blocking; run it in a worker thread. `audio` is 16 kHz mono float32."""
+    def transcribe(self, audio: np.ndarray, language: str = "en", prompt: str | None = None,
+                   words: bool = False) -> dict[str, Any]:
+        """Blocking; run it in a worker thread. `audio` is 16 kHz mono float32.
+
+        `words` (opt-in, /transcribe?words=1): Whisper's word timestamps are switched on and its
+        segments, each with its words, are returned as well under "timed_segments"."""
         import mlx_whisper
 
         result = mlx_whisper.transcribe(
@@ -77,7 +81,7 @@ class Transcriber:
             no_speech_threshold=0.6,
             # one utterance per request: the agent supplies context via prompt
             condition_on_previous_text=False,
-            word_timestamps=False,
+            word_timestamps=bool(words),
             verbose=None,  # no tqdm, no printing of text
             sample_len=max_new_tokens(len(audio) / SAMPLE_RATE),
         )
@@ -92,7 +96,7 @@ class Transcriber:
         else:
             avg_logprob = None
             no_speech = compression = temperature = None
-        return {
+        out = {
             "text": (result.get("text") or "").strip(),
             "avg_logprob": None if avg_logprob is None else round(float(avg_logprob), 4),
             "no_speech_prob": None if no_speech is None else round(no_speech, 4),
@@ -100,3 +104,6 @@ class Transcriber:
             "temperature": temperature,
             "segments": len(segments),
         }
+        if words:
+            out["timed_segments"] = segments
+        return out

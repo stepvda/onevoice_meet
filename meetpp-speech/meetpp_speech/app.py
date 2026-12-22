@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import statistics
 import time
@@ -22,6 +23,7 @@ from .auth import SIG_HEADER, TS_HEADER, ReplayGuard, check_timestamp, request_t
 from .config import Settings
 from .repetition import detect_repetition
 from .stt import Transcriber
+from .timings import timed_result
 from .tts import DEFAULT_VOICE, Synthesizer, cap_text
 
 log = logging.getLogger("meetpp_speech")
@@ -40,15 +42,29 @@ class Busy(Exception):
 class SttGate:
     """At most `max_parallel` transcriptions run; at most `queue_max_s` seconds of
     audio may wait for a slot. Single event loop, so no lock is needed: there is
-    no await between the admission check and the counter updates."""
+    no await between the admission check and the counter updates.
 
-    def __init__(self, max_parallel: int, queue_max_s: float):
+    Background requests (`priority=background`, the AI gateway's batch work) never
+    take the last free slots and never jump Meet's queue: one starts only while no
+    normal request waits and fewer than `max_parallel - background_reserve` (at
+    least 1) transcriptions run, first come first served among themselves. They
+    wait outside Meet's `queue_max_s` budget, at most `background_wait_s` each and
+    at most `background_queue_max` of them; beyond that they get Busy (503)."""
+
+    def __init__(self, max_parallel: int, queue_max_s: float, background_reserve: int = 1,
+                 background_wait_s: float = 120.0, background_queue_max: int = 8):
         self.max_parallel = max_parallel
         self.queue_max_ms = int(queue_max_s * 1000)
         self.sem = asyncio.Semaphore(max_parallel)
         self.running = 0
         self.waiting = 0
         self.waiting_ms = 0
+        self.bg_limit = max(1, max_parallel - max(0, background_reserve))
+        self.bg_wait_s = background_wait_s
+        self.bg_queue_max = background_queue_max
+        self.bg_running = 0
+        self.bg_waiting: deque[object] = deque()
+        self._changed = asyncio.Event()
 
     @asynccontextmanager
     async def slot(self, duration_s: float):
@@ -63,12 +79,52 @@ class SttGate:
         finally:
             self.waiting -= 1
             self.waiting_ms -= dur_ms
+            self._changed.set()
         self.running += 1
         try:
             yield
         finally:
             self.running -= 1
             self.sem.release()
+            self._changed.set()
+
+    def _background_may_start(self, ticket: object) -> bool:
+        return (bool(self.bg_waiting) and self.bg_waiting[0] is ticket
+                and self.waiting == 0 and self.running < self.bg_limit)
+
+    @asynccontextmanager
+    async def background_slot(self, duration_s: float):
+        if len(self.bg_waiting) >= max(1, self.bg_queue_max):
+            raise Busy()
+        ticket = object()
+        self.bg_waiting.append(ticket)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.bg_wait_s
+        try:
+            while not self._background_may_start(ticket):
+                left = deadline - loop.time()
+                if left <= 0:
+                    raise Busy()
+                self._changed.clear()
+                try:
+                    # Woken by every release; the timeout is only a safety net.
+                    await asyncio.wait_for(self._changed.wait(), timeout=min(left, 1.0))
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            self.bg_waiting.remove(ticket)
+            self._changed.set()
+        # No normal request waits and a slot is free: this acquire does not suspend.
+        await self.sem.acquire()
+        self.running += 1
+        self.bg_running += 1
+        try:
+            yield
+        finally:
+            self.running -= 1
+            self.bg_running -= 1
+            self.sem.release()
+            self._changed.set()
 
 
 class TTSRequest(BaseModel):
@@ -85,7 +141,8 @@ class Service:
         if synthesizer is None:
             synthesizer = Synthesizer(settings.kokoro_model, settings.kokoro_voices, settings.kokoro_threads)
         self.tts = synthesizer
-        self.gate = SttGate(settings.max_parallel, settings.queue_max_s)
+        self.gate = SttGate(settings.max_parallel, settings.queue_max_s, settings.background_reserve,
+                            settings.background_wait_s, settings.background_queue_max)
         self.replay = ReplayGuard(settings.clock_skew_s)
         self.decode_sem = asyncio.Semaphore(settings.decode_parallel)
         self.tts_sem = asyncio.Semaphore(settings.tts_parallel)
@@ -220,6 +277,8 @@ def create_app(settings: Settings, transcriber: Any = None, synthesizer: Any = N
             "queue_s": round(svc.gate.waiting_ms / 1000, 1),
             "busy": svc.gate.running,
             "max_parallel": settings.max_parallel,
+            "background": svc.gate.bg_running,
+            "background_queue": len(svc.gate.bg_waiting),
             "rtf_p50": svc.rtf_p50(),
             "tts_busy": svc.tts_running,
             "warmup_s": svc.warmup_s,
@@ -239,7 +298,12 @@ def create_app(settings: Settings, transcriber: Any = None, synthesizer: Any = N
         request: Request,
         language: str = Query("en", max_length=8),
         prompt: str | None = Query(None, max_length=8000),
+        words: bool = Query(False),
+        priority: Literal["normal", "background"] = Query("normal"),
     ) -> dict[str, Any]:
+        """`words=1` (opt-in): word timings and segments as well (timings.py). `priority=background`:
+        wait for free capacity instead of taking the last slot (SttGate). Without either option the
+        request and its response are exactly Meet's."""
         svc: Service = request.app.state.svc
         body = await authenticated_body(request, settings, settings.max_body_bytes, svc.replay)
         language = language.strip().lower() or "en"
@@ -261,17 +325,30 @@ def create_app(settings: Settings, transcriber: Any = None, synthesizer: Any = N
         if duration > settings.max_audio_s:
             raise HTTPException(413, f"audio longer than {settings.max_audio_s:.0f}s")
         if duration < MIN_AUDIO_S:
-            return {"text": "", "avg_logprob": None, "duration_s": round(duration, 3), "rtf": 0.0,
-                    "model": settings.model_name, "repetition": False}
+            empty: dict[str, Any] = {"text": "", "avg_logprob": None, "duration_s": round(duration, 3), "rtf": 0.0,
+                                     "model": settings.model_name, "repetition": False}
+            if words:
+                empty.update(language=language, words=[], segments=[])
+            return empty
 
+        background = priority == "background"
         t_queued = time.perf_counter()
         try:
-            async with svc.gate.slot(duration):
+            async with (svc.gate.background_slot(duration) if background else svc.gate.slot(duration)):
                 t_start = time.perf_counter()
                 loop = asyncio.get_running_loop()
-                result = await loop.run_in_executor(svc.stt_pool, svc.stt.transcribe, audio, language, prompt)
+                if words:
+                    run = functools.partial(svc.stt.transcribe, audio, language, prompt, words=True)
+                    result = await loop.run_in_executor(svc.stt_pool, run)
+                else:
+                    result = await loop.run_in_executor(svc.stt_pool, svc.stt.transcribe, audio, language, prompt)
                 elapsed = time.perf_counter() - t_start
         except Busy:
+            if background:
+                log.warning("background transcribe rejected: no free capacity (%d running, %d waiting, "
+                            "%d background waiting, %.1fs audio)", svc.gate.running, svc.gate.waiting,
+                            len(svc.gate.bg_waiting), duration)
+                raise HTTPException(503, "no free capacity", headers={"Retry-After": "5"}) from None
             log.warning("transcribe rejected: queue full (%d waiting, %.1fs audio)",
                         svc.gate.waiting, svc.gate.waiting_ms / 1000)
             raise HTTPException(503, "queue full", headers={"Retry-After": "2"}) from None
@@ -297,6 +374,16 @@ def create_app(settings: Settings, transcriber: Any = None, synthesizer: Any = N
             "temperature": result.get("temperature"),
             "wait_s": round(t_start - t_queued, 3),
         }
+        if words:
+            timed = timed_result(result.get("timed_segments") or [])
+            out.update(text=timed["text"], repetition=timed["repetition"])
+            if timed["repetition"]:
+                out.update(text_raw=text, repetition_ngram=timed["repetition_ngram"],
+                           repetition_segments=timed["repetition_count"])
+                log.warning("repetition loop in %d segment(s) of a %.1fs request",
+                            timed["repetition_count"], duration)
+            out.update(language=language, words=timed["words"], segments=timed["segments"])
+            return out
         rep = detect_repetition(text)
         if rep.found:
             out.update(text=rep.text, repetition=True, text_raw=text,

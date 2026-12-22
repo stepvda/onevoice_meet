@@ -48,6 +48,21 @@ accepted (replay; a retry must be signed again) gets **401**.
   415 (undecodable audio, more than 2 channels or a sample rate above 96 kHz),
   422 (unknown language), 503 + `Retry-After: 2` (queue full), 500 (model failure).
 
+Two opt-in query options, used by the One Voice AI gateway (`POST /ai/v1/audio/transcriptions`); Meet
+sends neither, and without them the request and the response are exactly as above:
+- `words=1`: Whisper runs with word timestamps, and the response also has `language`,
+  `words: [{word, start, end, probability}]` and `segments: [{id, start, end, text, avg_logprob,
+  no_speech_prob, compression_ratio, temperature}]` (seconds from the start of the audio). The
+  repetition guard then works per segment: a loop cuts that segment's text and words, the segments
+  after it are kept, and `repetition_segments` counts the segments that held one (`text_raw` is
+  Whisper's full text).
+- `priority=background`: the request never takes the last free slots and never goes before a Meet
+  request: it starts only while no other request waits and fewer than `max_parallel -
+  MEETPP_SPEECH_BACKGROUND_RESERVE` (at least 1; with the defaults: none) transcriptions run. It waits
+  outside Meet's 30 s queue budget, at most `MEETPP_SPEECH_BACKGROUND_WAIT_S`, with at most
+  `MEETPP_SPEECH_BACKGROUND_QUEUE` such requests waiting; otherwise **503** `no free capacity` +
+  `Retry-After: 5`. `/health` → `background` / `background_queue` = such requests running / waiting.
+
 Concurrency: at most **2 transcriptions run at once**, each in a worker thread.
 Requests that must wait may hold **up to 30 s of audio** in total; beyond that the
 request gets **503**. TTS runs one request at a time, with at most 4 waiting.
@@ -122,6 +137,9 @@ service retries the bind every 5 s before it loads any model.
 | `MEETPP_SPEECH_QUEUE_S` | `30` | seconds of waiting audio before 503 |
 | `MEETPP_SPEECH_MAX_AUDIO_S` | `300` | longest single request |
 | `MEETPP_SPEECH_MLX_CACHE_MB` | `512` | MLX buffer-cache cap (memory vs. speed) |
+| `MEETPP_SPEECH_BACKGROUND_RESERVE` | `1` | slots a `priority=background` request leaves free for Meet |
+| `MEETPP_SPEECH_BACKGROUND_WAIT_S` | `120` | longest a background request waits for free capacity |
+| `MEETPP_SPEECH_BACKGROUND_QUEUE` | `8` | background requests allowed to wait |
 | `KOKORO_THREADS` | `4` | onnxruntime threads for TTS |
 | `MEETPP_SPEECH_LOG_LEVEL` | `INFO` | |
 

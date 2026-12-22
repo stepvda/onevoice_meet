@@ -63,6 +63,11 @@ class Settings:
     mlx_cache_mb: int = 512        # MLX buffer cache cap (keeps memory modest)
     clock_skew_s: int = 60
     prompt_max_chars: int = 600
+    # --- priority=background (the AI gateway's batch work; Meet never sends it) ---
+    background_reserve: int = 1    # slots a background request leaves free: it starts only while
+                                   # fewer than max_parallel - reserve (at least 1) transcriptions run
+    background_wait_s: float = 120.0   # longest a background request waits for that capacity
+    background_queue_max: int = 8  # background requests allowed to wait
 
     @property
     def model_name(self) -> str:
@@ -94,4 +99,7 @@ class Settings:
             max_audio_s=_float("MEETPP_SPEECH_MAX_AUDIO_S", 300.0),
             kokoro_threads=max(1, _int("KOKORO_THREADS", 4)),
             mlx_cache_mb=max(0, _int("MEETPP_SPEECH_MLX_CACHE_MB", 512)),
+            background_reserve=max(0, _int("MEETPP_SPEECH_BACKGROUND_RESERVE", 1)),
+            background_wait_s=max(0.0, _float("MEETPP_SPEECH_BACKGROUND_WAIT_S", 120.0)),
+            background_queue_max=max(0, _int("MEETPP_SPEECH_BACKGROUND_QUEUE", 8)),
         )
