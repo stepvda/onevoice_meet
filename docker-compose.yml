@@ -10,7 +10,7 @@ x-logging: &default-logging
 
 services:
   caddy:
-    image: caddy:2
+    image: caddy:2@sha256:25cdc846626b62d05f6b633b9b40c2c9f6ef89b515dc76133cefd920f7dbe562
     logging: *default-logging
     restart: unless-stopped
     # Production (turn.witysk.org) runs a host-level `caddy-edge` layer4 proxy
@@ -68,7 +68,7 @@ services:
 
   livekit:
     logging: *default-logging
-    image: livekit/livekit-server:latest
+    image: livekit/livekit-server:latest@sha256:100b9a870616d02f5e3795b34e0b593b5054a26f8131a94fd3fa322ed3154b16
     restart: unless-stopped
     # Host networking is the pragmatic way to expose 50000-60000/udp without
     # publishing thousands of -p mappings. Signaling is still reverse-proxied
@@ -154,7 +154,7 @@ services:
 
   ingress:
     logging: *default-logging
-    image: livekit/ingress:latest
+    image: livekit/ingress:latest@sha256:2e1d3fcf10bfaebddaea74dc8b965410cda6377ed154451361b86ab3a9ee9f99
     restart: unless-stopped
     environment:
       # Same config-as-string trick as egress. We only use URL_INPUT (pulls
@@ -199,7 +199,7 @@ services:
 
   redis:
     logging: *default-logging
-    image: redis:7-alpine
+    image: redis:7-alpine@sha256:7aec734b2bb298a1d769fd8729f13b8514a41bf90fcdd1f38ec52267fbaa8ee6
     restart: unless-stopped
     # Published on 127.0.0.1 so livekit (host network) can reach it.
     # meeting-api (bridge network) still uses "redis:6379" via Docker DNS.

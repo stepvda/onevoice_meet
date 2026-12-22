@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from meetpp_speech.audio import AudioDecodeError, decode_to_16k_mono, encode, encode_ogg_opus
+from meetpp_speech.audio import AudioDecodeError, decode_to_16k_mono, encode, encode_ogg_opus, is_ogg_opus
 
 
 def _sine(sr: int, seconds: float, channels: int = 1) -> np.ndarray:
@@ -13,21 +13,42 @@ def _sine(sr: int, seconds: float, channels: int = 1) -> np.ndarray:
     return np.stack([x] * channels, axis=1) if channels > 1 else x
 
 
-@pytest.mark.parametrize("sr,channels,fmt,subtype", [
-    (16000, 1, "WAV", "PCM_16"),
-    (44100, 2, "WAV", "PCM_16"),
-    (48000, 1, "WAV", "FLOAT"),
-    (48000, 1, "OGG", "OPUS"),
-    (16000, 1, "OGG", "OPUS"),
-    (44100, 1, "OGG", "VORBIS"),
-])
-def test_decode_to_16k_mono(sr, channels, fmt, subtype):
+def _encoded(sr: int, seconds: float, channels: int = 1, fmt: str = "OGG", subtype: str = "OPUS") -> bytes:
     buf = io.BytesIO()
-    sf.write(buf, _sine(sr, 2.0, channels), sr, format=fmt, subtype=subtype)
-    x = decode_to_16k_mono(buf.getvalue())
+    sf.write(buf, _sine(sr, seconds, channels), sr, format=fmt, subtype=subtype)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("sr,channels", [(48000, 1), (16000, 1), (24000, 1), (48000, 2)])
+def test_decode_to_16k_mono(sr, channels):
+    x = decode_to_16k_mono(_encoded(sr, 2.0, channels))
     assert x.dtype == np.float32 and x.ndim == 1
     assert abs(len(x) / 16000 - 2.0) < 0.05
     assert 0.1 < np.abs(x).max() < 1.0
+
+
+@pytest.mark.parametrize("sr,fmt,subtype", [
+    (16000, "WAV", "PCM_16"),
+    (48000, "WAV", "FLOAT"),
+    (44100, "OGG", "VORBIS"),
+    (16000, "FLAC", "PCM_16"),
+    (16000, "AIFF", "PCM_16"),
+])
+def test_every_format_but_ogg_opus_is_refused_unread(monkeypatch, sr, fmt, subtype):
+    """Only Ogg/Opus reaches libsndfile (One Voice Mail D-0743)."""
+    data = _encoded(sr, 0.5, 1, fmt, subtype)
+    opened = []
+    monkeypatch.setattr(sf, "SoundFile", lambda *a, **k: opened.append(a) or pytest.fail("parsed"))
+    with pytest.raises(AudioDecodeError, match="Ogg/Opus"):
+        decode_to_16k_mono(data)
+    assert opened == []
+
+
+def test_an_ogg_stream_that_is_not_opus_is_refused():
+    vorbis = _encoded(44100, 0.5, 1, "OGG", "VORBIS")
+    assert not is_ogg_opus(vorbis)
+    with pytest.raises(AudioDecodeError, match="Ogg/Opus"):
+        decode_to_16k_mono(vorbis)
 
 
 def test_garbage_and_empty_are_rejected():
@@ -62,12 +83,6 @@ def test_encode_falls_back_to_wav(monkeypatch):
     assert ctype == "audio/wav" and data[:4] == b"RIFF"
 
 
-def _wav(sr: int, seconds: float, channels: int = 1) -> bytes:
-    buf = io.BytesIO()
-    sf.write(buf, _sine(sr, seconds, channels), sr, format="WAV", subtype="PCM_16")
-    return buf.getvalue()
-
-
 def test_too_long_is_refused_from_the_header_before_decoding(monkeypatch):
     from meetpp_speech.audio import AudioTooLong
 
@@ -84,9 +99,7 @@ def test_too_long_is_refused_from_the_header_before_decoding(monkeypatch):
     assert reads[-1]["frames"] == int(6.5 * 48000)  # the read itself is capped too
 
 
-def test_more_than_two_channels_or_odd_rates_are_refused():
+def test_more_than_two_channels_are_refused():
     with pytest.raises(AudioDecodeError, match="channels"):
-        decode_to_16k_mono(_wav(16000, 0.5, channels=3))
-    with pytest.raises(AudioDecodeError, match="sample rate"):
-        decode_to_16k_mono(_wav(192000, 0.1))
-    assert len(decode_to_16k_mono(_wav(44100, 0.5, channels=2), max_s=1.0)) == 8000
+        decode_to_16k_mono(_encoded(48000, 0.5, channels=3))
+    assert len(decode_to_16k_mono(_encoded(48000, 0.5, channels=2), max_s=1.0)) == 8000

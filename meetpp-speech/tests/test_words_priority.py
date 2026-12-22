@@ -17,7 +17,7 @@ import httpx
 import numpy as np
 import pytest
 
-from conftest import FakeSynthesizer, FakeTranscriber, make_settings, tone_wav
+from conftest import FakeSynthesizer, FakeTranscriber, make_settings, tone
 from meetpp_speech.app import create_app
 from meetpp_speech.timings import timed_result
 from test_api import client_for, signed_post
@@ -71,7 +71,7 @@ MEET_KEYS = ["text", "avg_logprob", "duration_s", "rtf", "model", "repetition", 
 def test_without_the_options_the_response_is_meets():
     t = FakeTranscriber()            # no `words` parameter at all: it must never be passed one
     with client_for(t) as c:
-        r = _post(c, tone_wav(1.5), "?language=en")
+        r = _post(c, tone(1.5), "?language=en")
     assert r.status_code == 200, r.text
     assert list(r.json()) == MEET_KEYS
     assert t.calls == [(1.5, "en", None)]
@@ -80,7 +80,7 @@ def test_without_the_options_the_response_is_meets():
 def test_words_returns_word_timings_and_segments():
     t = WordsTranscriber()
     with client_for(t) as c:
-        r = _post(c, tone_wav(4.5), "?language=en&words=1")
+        r = _post(c, tone(4.5), "?language=en&words=1")
     assert r.status_code == 200, r.text
     j = r.json()
     assert t.word_calls == [True]
@@ -95,9 +95,9 @@ def test_words_returns_word_timings_and_segments():
 
 def test_words_without_speech_and_on_tiny_audio():
     with client_for(WordsTranscriber(segments=[])) as c:
-        j = _post(c, tone_wav(1.0), "?words=true").json()
+        j = _post(c, tone(1.0), "?words=true").json()
         assert (j["text"], j["words"], j["segments"]) == ("", [], [])
-        tiny = _post(c, tone_wav(0.05), "?words=1").json()
+        tiny = _post(c, tone(0.05), "?words=1").json()
     assert tiny["text"] == "" and tiny["words"] == [] and tiny["segments"] == [] and tiny["language"] == "en"
 
 
@@ -107,7 +107,7 @@ def test_words_cuts_a_loop_in_its_segment_and_keeps_the_rest():
     seg1 = _seg(0.0, 30.0, loop, [(" " + w, i * 0.5, i * 0.5 + 0.4, 0.9) for i, w in enumerate(toks)])
     seg2 = _seg(30.0, 32.0, " Next item.", [(" Next", 30.0, 30.6, 0.9), (" item.", 30.6, 31.5, 0.9)])
     with client_for(WordsTranscriber(segments=[seg1, seg2])) as c:
-        j = _post(c, tone_wav(2.0), "?words=1").json()
+        j = _post(c, tone(2.0), "?words=1").json()
     assert j["repetition"] is True and j["repetition_segments"] == 1
     assert j["text"] == "We move on. Next item."
     assert [w["word"] for w in j["words"]] == ["We", "move", "on.", "Next", "item."]
@@ -147,7 +147,7 @@ def test_transcriber_asks_whisper_for_word_timestamps_only_with_words(monkeypatc
 
 def test_unknown_priority_is_422():
     with client_for() as c:
-        assert _post(c, tone_wav(1.0), "?priority=urgent").status_code == 422
+        assert _post(c, tone(1.0), "?priority=urgent").status_code == 422
 
 
 # --------------------------------------------------------------------------- priority=background
@@ -177,7 +177,7 @@ async def test_background_waits_for_free_capacity_and_meet_goes_first():
     request that arrives while it waits (or while it runs) starts at once."""
     probe = Probe(delay=0.4)
     app = await _app(probe, max_parallel=2, queue_max_s=30.0)
-    body = tone_wav(1.0)
+    body = tone(1.0)
     codes: dict[str, int] = {}
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
@@ -210,7 +210,7 @@ async def test_background_waits_for_free_capacity_and_meet_goes_first():
 async def test_background_never_jumps_meets_queue():
     probe = Probe(delay=0.3)
     app = await _app(probe, max_parallel=1, queue_max_s=30.0)
-    body = tone_wav(1.0)
+    body = tone(1.0)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
             async def go(label, query, delay):
@@ -229,7 +229,7 @@ async def test_background_never_jumps_meets_queue():
 async def test_background_gives_up_after_its_wait():
     probe = Probe(delay=0.8)
     app = await _app(probe, max_parallel=2, background_wait_s=0.2)
-    body = tone_wav(1.0)
+    body = tone(1.0)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
             out = {}
@@ -252,7 +252,7 @@ async def test_background_queue_is_bounded_and_outside_meets_budget():
     Meet still gets the free slot next to a waiting background request."""
     probe = Probe(delay=0.5)
     app = await _app(probe, max_parallel=2, queue_max_s=0.0, background_queue_max=1)
-    body = tone_wav(1.0)
+    body = tone(1.0)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
             out = {}

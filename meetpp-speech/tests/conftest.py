@@ -121,11 +121,16 @@ def make_settings(**kw) -> Settings:
     return Settings(**base)
 
 
-def tone_wav(seconds: float, sr: int = 16000) -> bytes:
+def tone(seconds: float, sr: int = 16000, fmt: str = "OGG", subtype: str = "OPUS") -> bytes:
+    """A 440 Hz tone; Ogg/Opus, as meetpp-agent sends, unless asked otherwise."""
     t = np.arange(int(sr * seconds)) / sr
     buf = io.BytesIO()
-    sf.write(buf, (0.1 * np.sin(2 * np.pi * 440 * t)).astype(np.float32), sr, format="WAV", subtype="PCM_16")
+    sf.write(buf, (0.1 * np.sin(2 * np.pi * 440 * t)).astype(np.float32), sr, format=fmt, subtype=subtype)
     return buf.getvalue()
+
+
+def tone_wav(seconds: float, sr: int = 16000) -> bytes:
+    return tone(seconds, sr, "WAV", "PCM_16")
 
 
 # --------------------------------------------------------------------------- live service

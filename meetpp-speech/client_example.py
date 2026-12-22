@@ -97,8 +97,10 @@ def main() -> int:
     if a.cmd == "transcribe":
         with open(a.file, "rb") as f:
             audio = f.read()
-        ctype = "audio/wav" if a.file.lower().endswith(".wav") else "audio/ogg"
-        status, out = transcribe(a.url, secret, audio, ctype, a.language, a.prompt)
+        if audio[:4] != b"OggS":
+            print("the service accepts Ogg/Opus only (e.g. ffmpeg -i in.wav -c:a libopus out.ogg)", file=sys.stderr)
+            return 2
+        status, out = transcribe(a.url, secret, audio, "audio/ogg", a.language, a.prompt)
         print(status, json.dumps(out, indent=2))
         return 0 if status == 200 else 1
     status, ctype, data = tts(a.url, secret, a.text, a.voice, a.format)
