@@ -130,6 +130,7 @@ service retries the bind every 5 s before it loads any model.
 |---|---|---|
 | `MEETPP_SPEECH_SECRET` | — (required) | shared with meetpp-agent; 32+ random chars |
 | `MEETPP_SPEECH_BIND` | `127.0.0.1` | production `10.88.0.2` (WireGuard address only) |
+| `MEETPP_SPEECH_LOCAL_BIND` | — | a second address on the same port for callers on this Mac, e.g. `127.0.0.1` for the AI gateway: the Mac can't reach its own WireGuard address (the connect goes into the tunnel) |
 | `MEETPP_SPEECH_PORT` | `9310` | |
 | `MEETPP_SPEECH_MODEL` | `mlx-community/whisper-large-v3-turbo` | rerun `install.sh` after changing it (pre-download) |
 | `KOKORO_MODEL` / `KOKORO_VOICES` | `models/kokoro-v1.0.onnx` / `models/voices-v1.0.bin` | |

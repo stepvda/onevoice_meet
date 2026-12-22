@@ -47,6 +47,9 @@ class Settings:
     secret: bytes
     bind: str = "127.0.0.1"
     port: int = 9310
+    # A second address on the same port, for callers on this Mac (the AI gateway). The WireGuard
+    # address can't be reached from the Mac itself: macOS sends the connect into the tunnel.
+    local_bind: str = ""
     model: str = DEFAULT_MODEL
     kokoro_model: Path = ROOT / "models" / "kokoro-v1.0.onnx"
     kokoro_voices: Path = ROOT / "models" / "voices-v1.0.bin"
@@ -85,6 +88,7 @@ class Settings:
             secret=secret.strip().encode("utf-8"),
             bind=os.environ.get("MEETPP_SPEECH_BIND", "").strip() or "127.0.0.1",
             port=_int("MEETPP_SPEECH_PORT", 9310),
+            local_bind=os.environ.get("MEETPP_SPEECH_LOCAL_BIND", "").strip(),
             model=os.environ.get("MEETPP_SPEECH_MODEL", "").strip() or DEFAULT_MODEL,
             kokoro_model=Path(
                 os.environ.get("KOKORO_MODEL", "").strip()
