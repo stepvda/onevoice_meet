@@ -11,7 +11,8 @@
 #   /opt/meetpp-speech/var     HOME, temporary files and the log (_meetpp, 700)
 #
 # The new daemon must answer /health with the models warmed up within three minutes;
-# otherwise it is stopped and the LaunchAgent comes back. Run it again after changing
+# otherwise it is stopped and the LaunchAgent comes back (on an update of the daemon, there is none:
+# it says so, and how to start it). Run it again after changing
 # the code: it copies the code anew and restarts the daemon.
 # Usage: sudo ./install-daemon.sh [--from <the owner's meetpp-speech folder>]
 set -euo pipefail
@@ -162,21 +163,40 @@ port="$(sed -n 's/^MEETPP_SPEECH_PORT=//p' "$ROOT/etc/env" | tr -d "\"' ")"
 # readiness is the service's own log line, written once both models are warmed up.
 log="$ROOT/var/log/meetpp-speech.log"
 seen="$( [ -f "$log" ] && wc -l < "$log" | tr -d ' ' || echo 0)"
+rollback() {
+  tail -20 "$ROOT/var/log/meetpp-speech.log" >&2 || true
+  launchctl bootout "system/$LABEL" 2>/dev/null || true
+  if [ -f "$AGENT.disabled-by-install-daemon" ]; then
+    echo "the daemon did not become healthy; the LaunchAgent comes back" >&2
+    mv "$PLIST" "$PLIST.failed"
+    mv "$AGENT.disabled-by-install-daemon" "$AGENT"
+    launchctl bootstrap "gui/$OWNER_UID" "$AGENT" 2>/dev/null || launchctl asuser "$OWNER_UID" launchctl load "$AGENT"
+  else
+    # An update of a daemon already installed: its old code is gone from $ROOT/app, so there is no
+    # older service to bring back. Say so plainly: Meet has no speech service until it runs.
+    echo "the daemon did not become healthy, and there is no LaunchAgent to go back to:" >&2
+    echo "meetpp-speech is NOT RUNNING. Start it again with: sudo launchctl bootstrap system $PLIST" >&2
+  fi
+  exit 1
+}
+
 launchctl bootout "gui/$OWNER_UID/$LABEL" 2>/dev/null || true
 [ -f "$AGENT" ] && mv "$AGENT" "$AGENT.disabled-by-install-daemon"
 launchctl bootout "system/$LABEL" 2>/dev/null || true
-for _ in $(seq 1 30); do lsof -nP -iTCP:"${port:-9310}" -sTCP:LISTEN >/dev/null 2>&1 || break; sleep 1; done
-launchctl bootstrap system "$PLIST"
-
-rollback() {
-  echo "the daemon did not become healthy; the LaunchAgent comes back" >&2
-  tail -20 "$ROOT/var/log/meetpp-speech.log" >&2 || true
-  launchctl bootout "system/$LABEL" 2>/dev/null || true
-  mv "$PLIST" "$PLIST.failed"
-  [ -f "$AGENT.disabled-by-install-daemon" ] && mv "$AGENT.disabled-by-install-daemon" "$AGENT"
-  launchctl bootstrap "gui/$OWNER_UID" "$AGENT" 2>/dev/null || launchctl asuser "$OWNER_UID" launchctl load "$AGENT"
-  exit 1
-}
+# bootout returns before launchd has let go of the label: a bootstrap at once fails with
+# "Bootstrap failed: 5: Input/output error" (2026-12-22 13:02: the old daemon stopped, the new one never
+# started, and set -e left before any rollback). Wait until the label is gone and the port is free,
+# then bootstrap, a few times if it still refuses.
+for _ in $(seq 1 30); do
+  launchctl print "system/$LABEL" >/dev/null 2>&1 || lsof -nP -iTCP:"${port:-9310}" -sTCP:LISTEN >/dev/null 2>&1 || break
+  sleep 1
+done
+booted=false
+for _ in 1 2 3 4 5; do
+  if launchctl bootstrap system "$PLIST"; then booted=true; break; fi
+  sleep 3
+done
+[ "$booted" = true ] || rollback
 ok=false
 for _ in $(seq 1 90); do
   new="$(tail -n +"$((seen + 1))" "$log" 2>/dev/null || true)"
