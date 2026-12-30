@@ -441,6 +441,15 @@ function onProxyMessage(ev: MessageEvent): void {
       email: d.email ?? null,
     });
   }
+  const dd = ev.data as { delegate_id?: string; delegate_status?: number; delegate_json?: unknown };
+  if (typeof dd.delegate_id === "string") {
+    const cbd = pendingProxy.get(`delegate:${dd.delegate_id}`);
+    if (cbd) {
+      pendingProxy.delete(`delegate:${dd.delegate_id}`);
+      cbd({ status: dd.delegate_status ?? 0, json: dd.delegate_json ?? null });
+    }
+    return;
+  }
   if (typeof d.fetch_id !== "string") return;
   const cb = pendingProxy.get(d.fetch_id);
   if (cb) {
@@ -493,6 +502,44 @@ export async function wityskProxyFetch(path: string, timeoutMs = 6000): Promise<
       pendingProxy.delete(id);
       window.clearTimeout(timer);
       resolve(null);
+    }
+  });
+}
+
+/**
+ * AI assistant (docs/AI_ASSISTANT.md): ask One Voice, through the bootstrap
+ * iframe (same-origin there, with this user's DPoP-bound session), for a
+ * short-lived delegated session for the meeting's assistant. `request` is
+ * meeting-api's signed description of what is asked (this room, this user,
+ * meeting-api's key); One Voice verifies it and binds the token to that key,
+ * so the token is useless anywhere but meeting-api. This page only carries
+ * it to meeting-api, never stores it.
+ *
+ * Resolves to the HTTP status and JSON from One Voice; status 0 = no answer
+ * (an older bootstrap page without this message, or a timeout).
+ */
+export async function requestAssistantDelegation(request: string, timeoutMs = 15000): Promise<ProxyResult> {
+  if (embedActive()) return { status: 0, json: { detail: "embedded" } };
+  await ensureProxyFrame();
+  const target = proxyFrame?.contentWindow;
+  if (!target) return null;
+  const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  return new Promise((resolve) => {
+    const key = `delegate:${id}`;
+    const timer = window.setTimeout(() => {
+      pendingProxy.delete(key);
+      resolve({ status: 0, json: null });
+    }, timeoutMs);
+    pendingProxy.set(key, (r) => {
+      window.clearTimeout(timer);
+      resolve(r);
+    });
+    try {
+      target.postMessage({ type: "witysk-sso-delegate", id, request }, ONE_WITYSK);
+    } catch {
+      pendingProxy.delete(key);
+      window.clearTimeout(timer);
+      resolve({ status: 0, json: null });
     }
   });
 }
@@ -550,6 +597,9 @@ export function forceBootstrapFromOneWitysk(): Promise<string | null> {
       if (ev.origin !== ONE_WITYSK) return;
       if (!ev.data || typeof ev.data !== "object") return;
       if ((ev.data as { type?: string }).type !== "witysk-sso") return;
+      // Replies to the fetch proxy / assistant invite share the message type
+      // but carry no token: they are not this handoff's answer.
+      if ("fetch_id" in ev.data || "delegate_id" in ev.data) return;
       const d = ev.data as {
         access_token?: string | null;
         name?: string | null;

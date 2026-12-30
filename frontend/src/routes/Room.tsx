@@ -69,6 +69,8 @@ import { useBrowserNotifications } from "../lib/browserNotifications";
 import { useJoinPolicy } from "../lib/joinPolicy";
 import { StageActionsContext, type StageActions } from "../lib/stageControls";
 import { embed, useEmbed } from "../lib/embed";
+import { assistantApi, chatApi, useAssistantState } from "../lib/assistant";
+import { AssistantNotice, EndMeetingDialog } from "../components/assistant/AssistantDialogs";
 
 interface InnerProps {
   meetingId: string | null;
@@ -469,6 +471,28 @@ function InnerRoom({ meetingId, isOwner, meetingTitle, brandingUrl, roomName, on
     }
   }
 
+  // Meet AI assistant (docs/AI_ASSISTANT.md): the room-wide state for the
+  // listening dot on the Chat button (IND-3), the join notice (TRA-13) and
+  // the End dialog (END-2).
+  const assistant = useAssistantState(room);
+  const [hadAssistant, setHadAssistant] = useState(false);
+  const [assistantNotice, setAssistantNotice] = useState("");
+  const [endDialogOpen, setEndDialogOpen] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    assistantApi
+      .status(roomName)
+      .then((st) => {
+        if (cancelled) return;
+        setHadAssistant(!!st.had_assistant || st.active);
+        if (st.notice) setAssistantNotice(st.notice);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [roomName, assistant?.id]);
+
   // Stage controls on every stream window: the host and co-hosts choose the
   // room-wide presenter (a camera, a screen share or the Meet++ board).
   const stageActions = useMemo<StageActions>(
@@ -486,6 +510,13 @@ function InnerRoom({ meetingId, isOwner, meetingTitle, brandingUrl, roomName, on
 
   async function endMeeting() {
     if (!meetingId) return;
+    // END-2: a meeting that had the AI assistant has a transcript, which End
+    // deletes; offer to download it first. Without the assistant End is as
+    // before (A-10).
+    if (assistant || hadAssistant) {
+      setEndDialogOpen(true);
+      return;
+    }
     if (!confirm(t("room.endMeetingConfirm"))) return;
     await withBusy("end-meeting", () => api.endMeeting(meetingId));
     await room.disconnect();
@@ -896,8 +927,20 @@ function InnerRoom({ meetingId, isOwner, meetingTitle, brandingUrl, roomName, on
               : "bg-primary-700 text-slate-100 hover:bg-primary-600",
           ].join(" ")}
         >
-          <MessageSquare size={16} />
+          <span className="relative inline-flex">
+            <MessageSquare size={16} />
+            {assistant && (
+              <span
+                data-testid="chat-assistant-dot"
+                title={t("assistant.listening", { defaultValue: "AI assistant is listening" })}
+                className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-red-500 ring-2 ring-primary-700 animate-pulse"
+              />
+            )}
+          </span>
           <span className="hidden md:inline">{t("room.chat")}</span>
+          {assistant && (
+            <span className="sr-only">{t("assistant.listening", { defaultValue: "AI assistant is listening" })}</span>
+          )}
         </button>
       </header>
 
@@ -1017,6 +1060,24 @@ function InnerRoom({ meetingId, isOwner, meetingTitle, brandingUrl, roomName, on
           onClose={() => setChatOpen(false)}
           isOwner={isOwner}
           meetingId={meetingId}
+          meetingTitle={meetingTitle ?? ""}
+        />
+        <AssistantNotice
+          sessionId={assistant?.status === "active" ? assistant.id : null}
+          notice={assistantNotice}
+          name={assistant?.name ?? "AI assistant"}
+        />
+        <EndMeetingDialog
+          open={endDialogOpen}
+          onCancel={() => setEndDialogOpen(false)}
+          download={() => chatApi.downloadTranscript(roomName, meetingTitle ?? "")}
+          onEnd={async () => {
+            if (!meetingId) return;
+            await api.endMeeting(meetingId);
+            setEndDialogOpen(false);
+            await room.disconnect();
+            navigate("/");
+          }}
         />
         {isOwner && livestreamMeeting && (
           <VideoPlaybackPanel

@@ -52,4 +52,8 @@ STT_COMPUTE_TYPE = os.environ.get("STT_COMPUTE_TYPE", "int8")
 _default_whisper_dir = "/models/whisper" if Path("/models/whisper").is_dir() else ""
 WHISPER_MODEL_DIR = os.environ.get("WHISPER_MODEL_DIR", _default_whisper_dir) or None
 
+# The AI assistant (docs/AI_ASSISTANT.md): the language it transcribes
+# (Whisper code, as voice mode; its own voice is English, Q-4).
+ASSISTANT_LANGUAGE = os.environ.get("ASSISTANT_STT_LANGUAGE", "en").strip().lower() or "en"
+
 SILERO_VAD_MODEL = os.environ.get("SILERO_VAD_MODEL", str(PACKAGE_ROOT / "models" / "silero_vad.onnx"))

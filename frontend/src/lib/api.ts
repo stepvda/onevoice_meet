@@ -349,6 +349,39 @@ export interface ChatMessageDTO {
     size: number | null;
   } | null;
   reactions: ChatReactionDTO[];
+  /** "chat" (typed), "transcript" (a spoken line), "assistant" (an answer),
+   *  "notice" (the assistant joined / left). Absent on old rows = "chat". */
+  kind?: "chat" | "transcript" | "assistant" | "notice";
+  meta?: ChatMeta | null;
+  updated_at?: string | null;
+}
+
+export interface ChatCard {
+  type: "document" | "wiki" | "link" | "weather" | "map" | "image" | "video" | "draft" | "saved_doc" | "data_file" | "convert";
+  id?: number | string;
+  title?: string;
+  source?: string;
+  slug?: string;
+  url?: string;
+  poster_url?: string;
+  docx_url?: string;
+  pdf_url?: string;
+  prompt?: string;
+  data?: Record<string, unknown>;
+  expires_at?: string;
+}
+
+export interface ChatMeta {
+  status?: "thinking" | "streaming" | "done" | "error";
+  cards?: ChatCard[];
+  progress?: { label: string | null; background?: boolean } | null;
+  error?: string | null;
+  speech?: "speaking" | "interrupted" | "done" | "skipped" | "unavailable";
+  question?: { text: string; name?: string; source?: "voice" | "chat" };
+  corrected?: { original: string; changes?: { from: string; to: string }[]; at?: string };
+  level?: string;
+  stt?: string;
+  video_status?: string;
 }
 
 export const CHAT_REACTIONS = ["😊", "👍", "😂", "😢", "😠", "🤓", "❤️", "👎"] as const;
@@ -921,79 +954,11 @@ export const api = {
   myBillingHistory: () =>
     request<BillingHistoryItem[]>("/api/v1/billing/me/billing-history"),
 
-  listChat: (roomName: string) =>
-    request<ChatMessageDTO[]>(`/api/v1/rooms/${roomName}/chat`),
-
+  // In-meeting chat calls need the room token: lib/assistant.ts `chatApi`.
   /** Owner-only — fetch a closed (or active) meeting's chat by id, for the
    * post-meeting transcript view from MyMeetings. */
   listMeetingChat: (meetingId: string) =>
     request<ChatMessageDTO[]>(`/api/v1/meetings/${meetingId}/chat`),
-
-  postChat: (
-    roomName: string,
-    body: {
-      sender_identity: string;
-      sender_name: string;
-      message: string;
-      reply_to_id?: number | null;
-    }
-  ) =>
-    request<ChatMessageDTO>(`/api/v1/rooms/${roomName}/chat`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-
-  /** Multipart attachment upload — image-only, 5 MB cap server-side. */
-  async postChatAttachment(
-    roomName: string,
-    fields: {
-      sender_identity: string;
-      sender_name: string;
-      message?: string;
-      reply_to_id?: number | null;
-      file: File;
-    }
-  ): Promise<ChatMessageDTO> {
-    const fd = new FormData();
-    fd.append("sender_identity", fields.sender_identity);
-    fd.append("sender_name", fields.sender_name);
-    if (fields.message) fd.append("message", fields.message);
-    if (fields.reply_to_id != null) fd.append("reply_to_id", String(fields.reply_to_id));
-    fd.append("file", fields.file);
-    const res = await fetch(`/api/v1/rooms/${roomName}/chat/attachment`, {
-      method: "POST",
-      body: fd,
-    });
-    if (!res.ok) {
-      let detail = res.statusText;
-      try {
-        const j = await res.clone().json();
-        detail = j.detail ?? detail;
-      } catch {
-        /* not JSON */
-      }
-      throw new Error(detail);
-    }
-    return (await res.json()) as ChatMessageDTO;
-  },
-
-  putChatReaction: (
-    roomName: string,
-    messageId: number,
-    body: { reactor_identity: string; reactor_name: string; emoji: string }
-  ) =>
-    request<{ ok: boolean }>(
-      `/api/v1/rooms/${roomName}/chat/${messageId}/reaction`,
-      { method: "PUT", body: JSON.stringify(body) }
-    ),
-
-  deleteChatReaction: (roomName: string, messageId: number, reactorIdentity: string) =>
-    request<void>(
-      `/api/v1/rooms/${roomName}/chat/${messageId}/reaction?reactor_identity=${encodeURIComponent(
-        reactorIdentity
-      )}`,
-      { method: "DELETE" }
-    ),
 
   pinChatMessage: (meetingId: string, messageId: number, pinned: boolean) =>
     request<{ ok: boolean; pinned_at: string | null }>(

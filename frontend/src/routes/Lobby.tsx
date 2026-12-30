@@ -14,6 +14,8 @@ import {
 import { getCachedMe, useMe } from "../lib/me";
 import { prewarmMedia } from "../lib/livekit";
 import { Button, Card, Field, Input } from "../components/ui";
+import { assistantApi, type AssistantStatus } from "../lib/assistant";
+import { acknowledgeAssistant } from "../components/assistant/AssistantDialogs";
 
 const CACHE_KEY = "meet:pending-token";
 
@@ -71,6 +73,8 @@ export default function Lobby() {
   const [waitToken, setWaitToken] = useState<string | null>(null);
   const [info, setInfo] = useState<PublicRoomInfo | null>(null);
   const [aiNotes, setAiNotes] = useState<{ active: boolean; provider_label?: string } | null>(null);
+  // Meet AI assistant (TRA-14): a late joiner is told before entry.
+  const [assistant, setAssistant] = useState<AssistantStatus | null>(null);
   // Pre-flight mic/camera state — null=untested, "ok"=granted, "denied"=blocked,
   // "error"=other (no devices, secure-context, etc.). We surface the result
   // before joining the room so a denied prompt doesn't dump the user mid-call.
@@ -98,6 +102,20 @@ export default function Lobby() {
       .roomActive(roomName)
       .then((r) => {
         if (!cancelled) setAiNotes(r);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [roomName]);
+
+  useEffect(() => {
+    if (!roomName) return;
+    let cancelled = false;
+    assistantApi
+      .status(roomName)
+      .then((r) => {
+        if (!cancelled) setAssistant(r);
       })
       .catch(() => undefined);
     return () => {
@@ -221,6 +239,8 @@ export default function Lobby() {
   }
 
   async function join(e: React.FormEvent) {
+    // TRA-14: the lobby showed the notice, so the room does not ask again.
+    if (assistant?.active && assistant.session?.id) acknowledgeAssistant(assistant.session.id);
     e.preventDefault();
     setBusy(true);
     setErr(null);
@@ -390,6 +410,20 @@ export default function Lobby() {
           >
             <b>{t("meetpp.button.aiNotesOn", { defaultValue: "AI notes on" })}</b> —{" "}
             {t("meetpp.lobbyNotice", { defaultValue: "Meet++ AI notes are active in this meeting. Your speech is transcribed only after you consent; recorded audio is deleted when the report is published." })}
+          </div>
+        )}
+
+        {assistant?.active && assistant.notice && (
+          <div
+            data-testid="lobby-assistant-notice"
+            role="note"
+            className="rounded-lg border border-red-400/50 bg-red-500/10 text-red-50 px-4 py-3 mb-4 text-sm flex gap-2"
+          >
+            <span className="mt-1 w-2 h-2 rounded-full bg-red-500 animate-pulse flex-shrink-0" aria-hidden />
+            <span>
+              <b>{t("assistant.lobbyTitle", { defaultValue: "AI assistant listening" })}</b> — {assistant.notice}{" "}
+              {t("assistant.lobbyJoin", { defaultValue: "By joining you accept this." })}
+            </span>
           </div>
         )}
 

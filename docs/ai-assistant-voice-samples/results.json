@@ -1,0 +1,201 @@
+{
+  "base": "http://127.0.0.1:9310",
+  "measured_at": "2026-12-30T20:05:47+0100",
+  "results": [
+    {
+      "voice": "am_michael",
+      "answer": 1,
+      "pieces": 1,
+      "first_piece": "Sure. The budget for the second quarter is forty-two thousand euros, which is about eight percent above the first quarter.",
+      "first_audio_ms": 2104.0,
+      "piece_ms": [
+        2104.0
+      ],
+      "audio_s": 7.79,
+      "rtf": 0.27
+    },
+    {
+      "voice": "am_michael",
+      "answer": 2,
+      "pieces": 2,
+      "first_piece": "Good question.",
+      "first_audio_ms": 368.8,
+      "piece_ms": [
+        368.8,
+        1866.3
+      ],
+      "audio_s": 9.79,
+      "rtf": 0.228
+    },
+    {
+      "voice": "am_michael",
+      "answer": 3,
+      "pieces": 3,
+      "first_piece": "I found three documents in your library about this.",
+      "first_audio_ms": 689.3,
+      "piece_ms": [
+        689.3,
+        1537.0,
+        1151.8
+      ],
+      "audio_s": 15.34,
+      "rtf": 0.22
+    },
+    {
+      "voice": "am_onyx",
+      "answer": 1,
+      "pieces": 1,
+      "first_piece": "Sure. The budget for the second quarter is forty-two thousand euros, which is about eight percent above the first quarter.",
+      "first_audio_ms": 1396.2,
+      "piece_ms": [
+        1396.2
+      ],
+      "audio_s": 6.91,
+      "rtf": 0.202
+    },
+    {
+      "voice": "am_onyx",
+      "answer": 2,
+      "pieces": 2,
+      "first_piece": "Good question.",
+      "first_audio_ms": 302.9,
+      "piece_ms": [
+        302.9,
+        1593.0
+      ],
+      "audio_s": 9.11,
+      "rtf": 0.208
+    },
+    {
+      "voice": "am_onyx",
+      "answer": 3,
+      "pieces": 3,
+      "first_piece": "I found three documents in your library about this.",
+      "first_audio_ms": 782.5,
+      "piece_ms": [
+        782.5,
+        1259.4,
+        999.6
+      ],
+      "audio_s": 14.51,
+      "rtf": 0.21
+    },
+    {
+      "voice": "am_adam",
+      "answer": 1,
+      "pieces": 1,
+      "first_piece": "Sure. The budget for the second quarter is forty-two thousand euros, which is about eight percent above the first quarter.",
+      "first_audio_ms": 1444.9,
+      "piece_ms": [
+        1444.9
+      ],
+      "audio_s": 6.31,
+      "rtf": 0.229
+    },
+    {
+      "voice": "am_adam",
+      "answer": 2,
+      "pieces": 2,
+      "first_piece": "Good question.",
+      "first_audio_ms": 383.6,
+      "piece_ms": [
+        383.6,
+        1665.5
+      ],
+      "audio_s": 8.73,
+      "rtf": 0.235
+    },
+    {
+      "voice": "am_adam",
+      "answer": 3,
+      "pieces": 3,
+      "first_piece": "I found three documents in your library about this.",
+      "first_audio_ms": 720.1,
+      "piece_ms": [
+        720.1,
+        1382.8,
+        936.0
+      ],
+      "audio_s": 12.93,
+      "rtf": 0.235
+    },
+    {
+      "voice": "bm_george",
+      "answer": 1,
+      "pieces": 1,
+      "first_piece": "Sure. The budget for the second quarter is forty-two thousand euros, which is about eight percent above the first quarter.",
+      "first_audio_ms": 1630.9,
+      "piece_ms": [
+        1630.9
+      ],
+      "audio_s": 7.53,
+      "rtf": 0.217
+    },
+    {
+      "voice": "bm_george",
+      "answer": 2,
+      "pieces": 2,
+      "first_piece": "Good question.",
+      "first_audio_ms": 357.2,
+      "piece_ms": [
+        357.2,
+        1688.5
+      ],
+      "audio_s": 9.75,
+      "rtf": 0.21
+    },
+    {
+      "voice": "bm_george",
+      "answer": 3,
+      "pieces": 3,
+      "first_piece": "I found three documents in your library about this.",
+      "first_audio_ms": 817.2,
+      "piece_ms": [
+        817.2,
+        1651.8,
+        1099.8
+      ],
+      "audio_s": 15.7,
+      "rtf": 0.227
+    },
+    {
+      "voice": "bm_lewis",
+      "answer": 1,
+      "pieces": 1,
+      "first_piece": "Sure. The budget for the second quarter is forty-two thousand euros, which is about eight percent above the first quarter.",
+      "first_audio_ms": 1528.8,
+      "piece_ms": [
+        1528.8
+      ],
+      "audio_s": 7.19,
+      "rtf": 0.213
+    },
+    {
+      "voice": "bm_lewis",
+      "answer": 2,
+      "pieces": 2,
+      "first_piece": "Good question.",
+      "first_audio_ms": 305.3,
+      "piece_ms": [
+        305.3,
+        1567.3
+      ],
+      "audio_s": 9.22,
+      "rtf": 0.203
+    },
+    {
+      "voice": "bm_lewis",
+      "answer": 3,
+      "pieces": 3,
+      "first_piece": "I found three documents in your library about this.",
+      "first_audio_ms": 655.8,
+      "piece_ms": [
+        655.8,
+        1241.7,
+        839.5
+      ],
+      "audio_s": 14.68,
+      "rtf": 0.186
+    }
+  ]
+}

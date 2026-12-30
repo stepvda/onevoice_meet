@@ -6,6 +6,12 @@
   DELETE /sessions/{sid}           leave the room (no final pass)
   POST   /tts                      announcement clip via tier 2 (cached)
   GET    /health
+
+  The AI assistant (docs/AI_ASSISTANT.md), a visible participant:
+  POST   /assistant/sessions                 join the room as the assistant
+  POST   /assistant/sessions/{aid}/questions a typed question from the chat
+  POST   /assistant/sessions/{aid}/stop-speaking
+  DELETE /assistant/sessions/{aid}           leave the room
 """
 from __future__ import annotations
 
@@ -28,6 +34,7 @@ from .tier2 import Tier2Client
 from .tts import DEFAULT_VOICE, TTSCache, TTSUnavailable
 from .vad import load_vad
 from .worker import STTWorker
+from .assistant.session import AssistantServices, AssistantSession
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("meetpp.agent")
@@ -47,6 +54,8 @@ class State:
     http: httpx.AsyncClient | None = None
     tts: TTSCache | None = None
     sessions: dict[str, AgentSession] = {}
+    assistants: dict[str, AssistantSession] = {}
+    tier2: Tier2Client | None = None
     closing: set[asyncio.Task] = set()
     load_task: asyncio.Task | None = None
     reap_task: asyncio.Task | None = None
@@ -80,6 +89,7 @@ async def lifespan(app: FastAPI):
         data_dir=config.DATA_DIR,
     )
     state.tts = TTSCache(config.DATA_DIR, tier2)
+    state.tier2 = tier2
     log.info(
         "meetpp-agent up: stt=%s/%s threads=%d vad=%s tier2=%s data_dir=%s",
         engine.primary,
@@ -94,6 +104,11 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         state.reap_task.cancel()
+        for a in list(state.assistants.values()):
+            try:
+                await asyncio.wait_for(a.close(), 10)
+            except Exception:  # noqa: BLE001
+                pass
         for s in list(state.sessions.values()):
             try:
                 await asyncio.wait_for(s.close(), 30)
@@ -236,6 +251,117 @@ async def tts(body: TtsBody):
         return JSONResponse(status_code=503, content={"detail": f"tts unavailable: {exc}"})
 
 
+# ─── AI assistant ──────────────────────────────────────────────────────────
+
+ASSISTANT_ID_RE = SESSION_ID_RE
+AssistantId = Annotated[str, Path(pattern=ASSISTANT_ID_RE)]
+
+
+class AssistantTts(BaseModel):
+    engine: str = "kokoro"
+    voice: str = DEFAULT_VOICE
+
+
+class AssistantStart(BaseModel):
+    assistant_id: str = Field(pattern=ASSISTANT_ID_RE)
+    room: str
+    ws_url: str
+    token: str
+    identity: str = Field(pattern=r"^ai-assistant-[0-9a-z]{26}$")
+    display_name: str = "AI assistant"
+    wake_name: str = "Chatbot"
+    inviter_identity: str = ""
+    meeting_title: str = ""
+    tts: AssistantTts = Field(default_factory=AssistantTts)
+    correction: bool = True
+
+
+class AssistantQuestion(BaseModel):
+    message_id: int | None = None
+    identity: str = ""
+    name: str = ""
+    text: str = Field(min_length=1, max_length=8000)
+
+
+def _assistant_services() -> AssistantServices:
+    services = state.services
+    return AssistantServices(
+        http=state.http,
+        worker=state.worker,
+        vad=services.vad,
+        tier2=state.tier2,
+        offload=services.offload,
+    )
+
+
+@app.post("/assistant/sessions", status_code=201)
+async def start_assistant(body: AssistantStart) -> dict:
+    """One assistant per meeting (Q-3): a second start for the same id is a
+    no-op (meeting-api's restart after a lost session sends a new one)."""
+    existing = state.assistants.get(body.assistant_id)
+    if existing is not None and not existing.closed and existing.failed is None:
+        return {"ok": True, "assistant_id": body.assistant_id, "existing": True}
+    for other in [a for a in state.assistants.values() if a.room_name == body.room and a.aid != body.assistant_id]:
+        state.assistants.pop(other.aid, None)
+        await other.close()
+    a = AssistantSession(
+        body.assistant_id,
+        room=body.room,
+        ws_url=body.ws_url,
+        token=body.token,
+        identity=body.identity,
+        display_name=body.display_name,
+        wake_name=body.wake_name,
+        inviter_identity=body.inviter_identity,
+        services=_assistant_services(),
+        tts_engine=body.tts.engine,
+        tts_voice=body.tts.voice,
+        correction=body.correction,
+        meeting_title=body.meeting_title,
+    )
+    state.assistants[body.assistant_id] = a
+    try:
+        await asyncio.wait_for(a.start(), START_TIMEOUT_S)
+    except Exception as exc:  # noqa: BLE001
+        state.assistants.pop(body.assistant_id, None)
+        log.exception("ASSISTANT aid=%s start failed", body.assistant_id)
+        try:
+            await a.close()
+        except Exception:  # noqa: BLE001
+            pass
+        raise HTTPException(status_code=502, detail=f"could not join room: {exc}") from exc
+    return {"ok": True, "assistant_id": body.assistant_id}
+
+
+def _assistant(aid: str) -> AssistantSession:
+    a = state.assistants.get(aid)
+    if a is None or a.closed:
+        raise HTTPException(status_code=404, detail="assistant not found")
+    return a
+
+
+@app.post("/assistant/sessions/{aid}/questions", status_code=202)
+async def assistant_question(aid: AssistantId, body: AssistantQuestion) -> dict:
+    _assistant(aid).typed_question(body.model_dump())
+    return {"ok": True}
+
+
+@app.post("/assistant/sessions/{aid}/stop-speaking")
+async def assistant_stop_speaking(aid: AssistantId) -> dict:
+    _assistant(aid).interrupt(None)
+    return {"ok": True}
+
+
+@app.delete("/assistant/sessions/{aid}", status_code=204, response_class=Response)
+async def stop_assistant(aid: AssistantId) -> Response:
+    a = state.assistants.pop(aid, None)
+    if a is not None:
+        task = asyncio.create_task(a.close())
+        state.closing.add(task)
+        task.add_done_callback(state.closing.discard)
+    return Response(status_code=204)
+
+
 @app.get("/health")
 async def health() -> dict:
     engine, worker, services = state.engine, state.worker, state.services
@@ -251,4 +377,5 @@ async def health() -> dict:
         "rtf_p50": r(services.rtf.percentile(50)) if services else None,
         "backlog_s": round(worker.backlog_s(), 1) if worker else 0.0,
         "tier2": "off" if tier2 is None else tier2.state,
+        "assistant_sessions": [a.health() for a in state.assistants.values() if not a.closed and a.failed is None],
     }

@@ -367,6 +367,11 @@ async def livekit_webhook(
             if row:
                 row.left_at = _now()
                 db.commit()
+            # The AI assistant leaves with its inviter (INV-6), after a short
+            # grace for a reload or a network blip.
+            from app.assistant import service as assistant_service
+
+            background.add_task(assistant_service.on_participant_left, event.room.name, event.participant.identity)
 
     elif etype == "room_finished" and event.room:
         if is_ti_cafe_room(event.room.name):
@@ -376,6 +381,10 @@ async def livekit_webhook(
             m.is_active = False
             m.closed_at = _now()
             db.commit()
+        if m:
+            from app.assistant import service as assistant_service
+
+            background.add_task(assistant_service.stop_for_meeting, m.id, "meeting_ended")
         # The room is gone — any playback still pointed at it would loop
         # invisibly forever (transcoding at a full core into nothing).
         # Tear it down, EXCEPT for the persistent TITV channel, whose

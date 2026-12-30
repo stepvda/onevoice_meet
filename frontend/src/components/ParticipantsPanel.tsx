@@ -1,14 +1,16 @@
 import {
   useLocalParticipant,
   useRemoteParticipants,
+  useRoomContext,
 } from "@livekit/components-react";
-import { Crown, Hand, Mic, MicOff, ShieldCheck, ShieldOff, Users, Video, VideoOff, X } from "lucide-react";
+import { Bot, Crown, Hand, Mic, MicOff, ShieldCheck, ShieldOff, Users, Video, VideoOff, X } from "lucide-react";
 import { Track } from "livekit-client";
 import type { Participant } from "livekit-client";
 import { useTranslation } from "react-i18next";
 import { api } from "../lib/api";
 import { useEffect, useState } from "react";
 import { useHandRaiseState } from "../lib/handRaise";
+import { assistantApi, isAssistantIdentity } from "../lib/assistant";
 
 interface Props {
   open: boolean;
@@ -174,7 +176,10 @@ function ParticipantRow({
 }) {
   const { t } = useTranslation();
   const hand = useHandRaiseState(p);
+  const room = useRoomContext();
   const name = p.name || p.identity || t("common.anonymous");
+  // INV-4: the Meet AI assistant is a participant, recognisably an AI.
+  const isAi = isAssistantIdentity(p.identity);
   return (
     <li
       data-testid={`participant-${p.identity}`}
@@ -185,13 +190,28 @@ function ParticipantRow({
       ].join(" ")}
     >
       <div className="flex items-center gap-3 min-w-0">
-        <div className="flex-shrink-0 h-7 w-7 rounded-full bg-primary-600 flex items-center justify-center text-xs font-semibold text-slate-50">
-          {name.slice(0, 1).toUpperCase()}
+        <div
+          className={[
+            "flex-shrink-0 h-7 w-7 rounded-full flex items-center justify-center text-xs font-semibold text-slate-50",
+            isAi ? "bg-accent-600" : "bg-primary-600",
+          ].join(" ")}
+        >
+          {isAi ? <Bot size={15} /> : name.slice(0, 1).toUpperCase()}
         </div>
         <div className="flex-1 min-w-0">
           <div className="text-sm text-slate-100 truncate flex items-center gap-1.5">
             <span className="truncate">{name}</span>
             {isMe && <span className="text-xs text-slate-400 flex-shrink-0">{t("participants.you")}</span>}
+            {isAi && (
+              <span
+                data-testid="participant-ai-badge"
+                title={t("assistant.aiParticipant", { defaultValue: "AI assistant — listening and transcribing" })}
+                className="flex-shrink-0 inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded bg-accent-600/30 text-accent-300"
+              >
+                AI
+                <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" aria-hidden />
+              </span>
+            )}
             {p.identity?.startsWith("user-") && (
               <span title={t("participants.authenticatedOwner")} className="text-amber-400 flex-shrink-0">
                 <Crown size={12} />
@@ -235,7 +255,22 @@ function ParticipantRow({
           to ~36 px and truncate it to invisible — exactly the bug the
           screenshot showed for "stepvda". A second row gives controls
           the full panel width AND keeps the 44 px tap target. */}
-      {isOwner && !isMe && meetingId && (
+      {isOwner && isAi && (
+        <div className="flex items-center gap-1 justify-end">
+          <button
+            type="button"
+            title={t("assistant.removeAssistant", { defaultValue: "Remove the AI assistant" })}
+            aria-label={t("assistant.removeAssistant", { defaultValue: "Remove the AI assistant" })}
+            data-testid={`participant-kick-${p.identity}`}
+            disabled={busyId !== null}
+            onClick={() => withBusy(p.identity, () => assistantApi.remove(room.name))}
+            className="min-w-11 min-h-11 inline-flex items-center justify-center rounded hover:bg-red-700/40 text-red-300 disabled:opacity-50"
+          >
+            <X size={18} />
+          </button>
+        </div>
+      )}
+      {isOwner && !isMe && !isAi && meetingId && (
         <div className="flex items-center gap-1 justify-end">
           {userSub && onToggleCohost && (
             <button

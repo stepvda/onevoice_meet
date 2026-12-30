@@ -297,6 +297,47 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = 45.0
     llm_max_retries: int = 2
 
+    # ─── Meet AI assistant (docs/AI_ASSISTANT.md) ──────────────────────────
+    # Kill switch. Off: no Invite button, invites refused, a running assistant
+    # is stopped at its next heartbeat. Chat protection (room token) is on
+    # regardless.
+    assistant_enabled: bool = False
+    # JSON list of meeting-owner subs allowed to have the assistant (empty =
+    # every meeting).
+    assistant_pilot_owner_subs: list[str] = []
+    # The name it answers to by voice (LIS-2) and the name in People / chat.
+    assistant_wake_name: str = "Chatbot"
+    assistant_display_name: str = "Chatbot (AI assistant)"
+    # TI One Voice backend, server to server (delegated session, assistant
+    # API). One Voice is the only party that mints the delegated token.
+    onevoice_api_url: str = "https://one.witysk.org"
+    # Speech output (ANS-4..6): a setting, not code. engine "kokoro" =
+    # meetpp-speech on the Mac Studio; "qwen3-tts" = the One Voice AI gateway.
+    assistant_tts_engine: str = "kokoro"
+    assistant_tts_voice: str = "am_michael"
+    # Hard rule (spec §2): every model call stays on our own hardware. Any AI
+    # URL the assistant is configured with must have one of these hosts, or
+    # the function that needs it is refused (and the chat says so).
+    assistant_local_ai_hosts: list[str] = [
+        "one.witysk.org", "10.88.0.2", "127.0.0.1", "localhost",
+        "host.docker.internal", "macstudio.local",
+    ]
+    # Transcript self-correction (TRA-6..10): the local model through the One
+    # Voice AI gateway. Empty base URL = reuse LLM_BASE_URL (if it is local).
+    assistant_correction_enabled: bool = True
+    assistant_llm_base_url: str = ""
+    assistant_llm_api_key: str = ""
+    assistant_llm_model: str = ""
+    # An invite that never got its delegated token is dropped after this.
+    assistant_pending_timeout_seconds: int = 180
+    # Upper bound on one assistant session (the delegation's own cap rules).
+    assistant_max_hours: float = 12.0
+    # Time zone for the TI Assistant's dates and the downloaded transcript
+    # when the browser does not say.
+    assistant_timezone: str = "Europe/Brussels"
+    # Chat-history page size (SEC-4).
+    chat_page_size: int = 1000
+
     # STT configuration handed to meetpp-agent (also read there).
     stt_model: str = "small"
     stt_degrade_model: str = "base"

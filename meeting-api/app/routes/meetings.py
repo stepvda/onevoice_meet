@@ -594,6 +594,13 @@ async def end_or_hide_meeting(meeting_id: str, user: RequireUser, db: Session = 
                 logging.getLogger(__name__).exception(
                     "close: playback teardown failed for meeting %s", m.id
                 )
+        # The AI assistant leaves first, then End meeting deletes the
+        # transcript and everything kept for it (END-4; the SPA offers the
+        # download before it calls this). Meetings it never joined keep their
+        # chat as before (A-10).
+        from app.assistant import service as assistant_service
+
+        await assistant_service.stop_for_meeting(m.id, "meeting_ended")
         lk = livekit_api()
         try:
             try:
@@ -604,6 +611,7 @@ async def end_or_hide_meeting(meeting_id: str, user: RequireUser, db: Session = 
             await lk.aclose()
         m.is_active = False
         m.closed_at = datetime.now(timezone.utc)
+        assistant_service.purge_meeting(db, m)
     else:
         m.hidden = True
 

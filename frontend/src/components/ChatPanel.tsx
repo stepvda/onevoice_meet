@@ -1,13 +1,23 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { Image as ImageIcon, Pin, PinOff, Reply, Send, Smile, X } from "lucide-react";
+import { Image as ImageIcon, Paperclip, Pin, PinOff, Reply, Send, Smile, X } from "lucide-react";
 import { usePreferences } from "../lib/preferences";
 import { useLocalParticipant, useRoomContext } from "@livekit/components-react";
 import { RoomEvent } from "livekit-client";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { api, CHAT_REACTIONS, ChatMessageDTO } from "../lib/api";
+import {
+  ASSISTANT_ACCEPT,
+  ASSISTANT_MAX_BYTES,
+  assistantApi,
+  chatApi,
+  IMAGE_ACCEPT,
+  useAssistantState,
+} from "../lib/assistant";
+import AssistantBar from "./assistant/AssistantBar";
+import { AssistantBubble, NoticeRow, TranscriptLine } from "./assistant/AssistantRows";
 
 // Use the system font ("native") set so we don't depend on jsdelivr/CDN
 // emoji sprite assets — those were getting blocked by our CSP / not loading
@@ -24,6 +34,15 @@ interface Props {
   onClose: () => void;
   isOwner?: boolean;
   meetingId?: string | null;
+  meetingTitle?: string;
+}
+
+function mergeRows(cur: ChatMessageDTO[], rows: ChatMessageDTO[]): ChatMessageDTO[] {
+  if (!rows.length) return cur;
+  const byId = new Map<number, ChatMessageDTO>();
+  for (const m of cur) byId.set(m.id, m);
+  for (const m of rows) byId.set(m.id, m);
+  return [...byId.values()].sort((a, b) => a.id - b.id);
 }
 
 interface ChatRefetchSignal {
@@ -31,7 +50,7 @@ interface ChatRefetchSignal {
   type: "chat-refetch";
 }
 
-export default function ChatPanel({ open, onClose, isOwner = false, meetingId = null }: Props) {
+export default function ChatPanel({ open, onClose, isOwner = false, meetingId = null, meetingTitle = "" }: Props) {
   const { t } = useTranslation();
   const { roomName = "" } = useParams();
   const room = useRoomContext();
@@ -47,6 +66,13 @@ export default function ChatPanel({ open, onClose, isOwner = false, meetingId = 
   const [reactionTargetId, setReactionTargetId] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [assistantEnabled, setAssistantEnabled] = useState(false);
+  const assistant = useAssistantState(room);
+  const serverTimeRef = useRef<string | null>(null);
+  const maxIdRef = useRef(0);
+  const stickToBottomRef = useRef(true);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textInputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -55,38 +81,89 @@ export default function ChatPanel({ open, onClose, isOwner = false, meetingId = 
   const myIdentity = localParticipant?.identity ?? "";
   const myName = localParticipant?.name || myIdentity || t("common.anonymous");
 
+  // Incremental sync (SEC-4): new rows after the newest we have, and rows
+  // changed since the last sync (transcript corrections, a streaming answer).
+  const syncing = useRef(false);
+  const again = useRef(false);
   const refetch = useCallback(async () => {
     if (!roomName) return;
+    if (syncing.current) {
+      again.current = true;
+      return;
+    }
+    syncing.current = true;
     try {
-      const rows = await api.listChat(roomName);
-      setMessages(rows);
+      do {
+        again.current = false;
+        const page = await chatApi.sync(roomName, maxIdRef.current, serverTimeRef.current);
+        serverTimeRef.current = page.server_time;
+        if (page.messages.length) {
+          setMessages((cur) => mergeRows(cur, page.messages));
+          maxIdRef.current = Math.max(maxIdRef.current, ...page.messages.map((m) => m.id));
+        }
+        if (page.has_more) again.current = true;
+      } while (again.current);
     } catch {
       /* swallow — best-effort refresh */
+    } finally {
+      syncing.current = false;
     }
   }, [roomName]);
 
-  // Initial load.
+  // Initial load: the newest page (at most 1000), older pages on demand.
   useEffect(() => {
     if (!roomName) {
       setHistoryLoaded(true);
       return;
     }
     let cancelled = false;
-    api
-      .listChat(roomName)
-      .then((rows) => {
-        if (!cancelled) setMessages(rows);
+    chatApi
+      .history(roomName)
+      .then((page) => {
+        if (cancelled) return;
+        setMessages(page.messages);
+        setHasMore(page.has_more);
+        serverTimeRef.current = page.server_time;
+        maxIdRef.current = page.messages.length ? page.messages[page.messages.length - 1].id : 0;
       })
-      .catch(() => {
-        /* noop */
+      .catch((e) => {
+        if (!cancelled) setErr((e as Error).message);
       })
       .finally(() => {
         if (!cancelled) setHistoryLoaded(true);
+      });
+    assistantApi
+      .status(roomName)
+      .then((st) => {
+        if (!cancelled) setAssistantEnabled(st.enabled);
+      })
+      .catch(() => {
+        /* no assistant here */
       });
     return () => {
       cancelled = true;
     };
   }, [roomName]);
+
+  async function loadOlder() {
+    if (!messages.length || loadingOlder) return;
+    setLoadingOlder(true);
+    const el = scrollerRef.current;
+    const before = el ? el.scrollHeight - el.scrollTop : 0;
+    try {
+      const page = await chatApi.history(roomName, messages[0].id);
+      stickToBottomRef.current = false;
+      setMessages((cur) => mergeRows(cur, page.messages));
+      setHasMore(page.has_more);
+      requestAnimationFrame(() => {
+        if (el) el.scrollTop = el.scrollHeight - before;
+      });
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setLoadingOlder(false);
+    }
+  }
 
   // Real-time fan-out: peers publish a small "refetch" hint over LiveKit's
   // data channel after every write, and we re-pull state from the API.
@@ -122,11 +199,12 @@ export default function ChatPanel({ open, onClose, isOwner = false, meetingId = 
     }
   }, [room]);
 
-  // Auto-scroll on growth.
+  // Auto-scroll on growth — unless the reader scrolled up to read.
+  const lastRow = messages[messages.length - 1];
   useEffect(() => {
     if (!open || !scrollerRef.current) return;
-    scrollerRef.current.scrollTop = scrollerRef.current.scrollHeight;
-  }, [messages.length, open]);
+    if (stickToBottomRef.current) scrollerRef.current.scrollTop = scrollerRef.current.scrollHeight;
+  }, [messages.length, lastRow?.message, lastRow?.updated_at, open]);
 
   // Lookup table for inline reply rendering.
   const byId = useMemo(() => {
@@ -143,13 +221,10 @@ export default function ChatPanel({ open, onClose, isOwner = false, meetingId = 
     setBusy(true);
     setErr(null);
     try {
-      const row = await api.postChat(roomName, {
-        sender_identity: myIdentity,
-        sender_name: myName,
-        message: v,
-        reply_to_id: replyTo?.id ?? null,
-      });
-      setMessages((cur) => [...cur, row]);
+      const row = await chatApi.post(roomName, { message: v, reply_to_id: replyTo?.id ?? null });
+      stickToBottomRef.current = true;
+      setMessages((cur) => mergeRows(cur, [row]));
+      maxIdRef.current = Math.max(maxIdRef.current, row.id);
       setText("");
       setReplyTo(null);
       await broadcastRefetch();
@@ -162,17 +237,27 @@ export default function ChatPanel({ open, onClose, isOwner = false, meetingId = 
 
   async function uploadImage(file: File) {
     if (busy) return;
+    // With the assistant: the TI Assistant's types, up to 300 MB (CAP-12);
+    // without it, images only (the server checks both).
+    if (!assistant && !file.type.startsWith("image/")) {
+      setErr(t("assistant.imagesOnly", { defaultValue: "Only images can be shared here." }));
+      return;
+    }
+    if (assistant && file.size > ASSISTANT_MAX_BYTES) {
+      setErr(t("assistant.tooLarge", { defaultValue: "The file is larger than 300 MB." }));
+      return;
+    }
     setBusy(true);
     setErr(null);
     try {
-      const row = await api.postChatAttachment(roomName, {
-        sender_identity: myIdentity,
-        sender_name: myName,
+      const row = await chatApi.attach(roomName, {
         message: text.trim() || undefined,
         reply_to_id: replyTo?.id ?? null,
         file,
       });
-      setMessages((cur) => [...cur, row]);
+      stickToBottomRef.current = true;
+      setMessages((cur) => mergeRows(cur, [row]));
+      maxIdRef.current = Math.max(maxIdRef.current, row.id);
       setText("");
       setReplyTo(null);
       await broadcastRefetch();
@@ -208,13 +293,9 @@ export default function ChatPanel({ open, onClose, isOwner = false, meetingId = 
     );
     try {
       if (removing) {
-        await api.deleteChatReaction(roomName, messageId, myIdentity);
+        await chatApi.unreact(roomName, messageId);
       } else {
-        await api.putChatReaction(roomName, messageId, {
-          reactor_identity: myIdentity,
-          reactor_name: myName,
-          emoji,
-        });
+        await chatApi.react(roomName, messageId, emoji);
       }
       await broadcastRefetch();
     } catch (e) {
@@ -273,7 +354,12 @@ export default function ChatPanel({ open, onClose, isOwner = false, meetingId = 
       aria-label={t("chatPanel.ariaLabel")}
     >
       <header className="flex items-center justify-between px-4 py-3 border-b border-primary-700">
-        <h2 className="text-sm font-semibold text-slate-100">{t("chatPanel.title")}</h2>
+        <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+          {t("chatPanel.title")}
+          {assistant && (
+            <span className="h-2 w-2 rounded-full bg-red-500 animate-pulse" aria-label={t("assistant.listening", { defaultValue: "AI assistant is listening" })} />
+          )}
+        </h2>
         <button
           type="button"
           onClick={onClose}
@@ -284,6 +370,16 @@ export default function ChatPanel({ open, onClose, isOwner = false, meetingId = 
           <X size={18} />
         </button>
       </header>
+
+      <AssistantBar
+        roomName={roomName}
+        meetingTitle={meetingTitle}
+        enabled={assistantEnabled}
+        state={assistant}
+        myIdentity={myIdentity}
+        isOwner={isOwner}
+        hasTranscript={messages.some((m) => m.kind === "transcript" || m.kind === "assistant")}
+      />
 
       {messages.some((m) => m.pinned_at) && (
         <div
@@ -316,15 +412,33 @@ export default function ChatPanel({ open, onClose, isOwner = false, meetingId = 
 
       <div
         ref={scrollerRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+        }}
         className="flex-1 overflow-y-auto px-3 py-3 flex flex-col gap-2"
         data-testid="chat-messages"
       >
+        {hasMore && (
+          <button
+            type="button"
+            onClick={loadOlder}
+            disabled={loadingOlder}
+            data-testid="chat-load-older"
+            className="self-center text-xs text-slate-400 hover:text-slate-200 px-2 py-1 rounded hover:bg-primary-800"
+          >
+            {loadingOlder ? "…" : t("assistant.loadOlder", { defaultValue: "Load earlier messages" })}
+          </button>
+        )}
         {historyLoaded && messages.length === 0 && (
           <p className="text-sm text-slate-400 px-1">{t("chatPanel.empty")}</p>
         )}
         {messages.map((m) => {
           const mine = m.sender_identity === myIdentity;
           const parent = m.reply_to_id != null ? byId.get(m.reply_to_id) : null;
+          if (m.kind === "transcript") return <TranscriptLine key={m.id} msg={m} />;
+          if (m.kind === "notice") return <NoticeRow key={m.id} msg={m} />;
+          if (m.kind === "assistant") return <AssistantBubble key={m.id} msg={m} parent={parent ?? null} />;
           return (
             <MessageBubble
               key={m.id}
@@ -385,7 +499,7 @@ export default function ChatPanel({ open, onClose, isOwner = false, meetingId = 
         <input
           ref={fileInputRef}
           type="file"
-          accept="image/jpeg,image/png,image/webp,image/gif"
+          accept={assistant ? ASSISTANT_ACCEPT : IMAGE_ACCEPT}
           className="hidden"
           data-testid="chat-file-input"
           aria-label={t("chatPanel.attachImage", { defaultValue: "Attach image" })}
@@ -405,7 +519,7 @@ export default function ChatPanel({ open, onClose, isOwner = false, meetingId = 
           data-testid="chat-attach"
           className="p-2 rounded-lg text-slate-300 hover:bg-primary-700 disabled:opacity-50"
         >
-          <ImageIcon size={18} />
+          {assistant ? <Paperclip size={18} /> : <ImageIcon size={18} />}
         </button>
         {emojiPickerEnabled && (
           <button
@@ -427,6 +541,14 @@ export default function ChatPanel({ open, onClose, isOwner = false, meetingId = 
           ref={textInputRef}
           value={text}
           onChange={(e) => setText(e.target.value)}
+          onPaste={(e) => {
+            // CAP-2: a pasted file or screenshot is shared like an attachment.
+            const f = e.clipboardData?.files?.[0];
+            if (f) {
+              e.preventDefault();
+              uploadImage(f);
+            }
+          }}
           rows={1}
           onKeyDown={(e) => {
             // `chat.sendOnEnter`: when true (default), bare Enter sends and
@@ -439,7 +561,11 @@ export default function ChatPanel({ open, onClose, isOwner = false, meetingId = 
               sendText();
             }
           }}
-          placeholder={t("chatPanel.placeholder")}
+          placeholder={
+            assistant
+              ? t("assistant.placeholder", { defaultValue: "Message everyone and the AI assistant" })
+              : t("chatPanel.placeholder")
+          }
           aria-label={t("chatPanel.messageAria")}
           data-testid="chat-input"
           className="flex-1 px-3 py-2 rounded-lg bg-primary-800 text-slate-100 border border-primary-700 placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-primary-500 resize-none max-h-32"

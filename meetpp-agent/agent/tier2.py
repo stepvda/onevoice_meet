@@ -180,6 +180,7 @@ class Tier2Client:
         timeout: float,
         content_type: str = "audio/ogg",
         language: str = config.LANGUAGE,
+        priority: str | None = None,
     ) -> dict:
         """Returns the service JSON ``{text, avg_logprob, duration_s, rtf,
         model, repetition}``. ``timeout`` covers queueing for a slot too."""
@@ -189,7 +190,13 @@ class Tier2Client:
                 request = self.client.build_request(
                     "POST",
                     f"{self.base_url}/transcribe",
-                    params={"language": language, "prompt": (prompt or "")[-PROMPT_MAX_CHARS:]},
+                    params={
+                        "language": language,
+                        "prompt": (prompt or "")[-PROMPT_MAX_CHARS:],
+                        # meetpp-speech serves "background" work (checks, batch)
+                        # only when no live request waits.
+                        **({"priority": priority} if priority else {}),
+                    },
                     content=audio,
                     headers={"Content-Type": content_type},
                     timeout=timeout,
@@ -215,13 +222,14 @@ class Tier2Client:
         except httpx.HTTPError as exc:
             raise Tier2Error(f"{type(exc).__name__}: {exc}") from exc
 
-    async def tts(self, text: str, voice: str, timeout: float = 30.0) -> tuple[bytes, str]:
+    async def tts(self, text: str, voice: str, timeout: float = 30.0, fmt: str = "ogg") -> tuple[bytes, str]:
         """Returns (audio bytes, content type): audio/ogg, or audio/wav when
-        the service could not encode Opus."""
+        the service could not encode Opus (or when ``fmt="wav"`` asked for
+        it: the assistant plays raw PCM and skips the Opus round trip)."""
         request = self.client.build_request(
             "POST",
             f"{self.base_url}/tts",
-            content=dumps({"text": text, "voice": voice, "format": "ogg"}),
+            content=dumps({"text": text, "voice": voice, "format": fmt}),
             headers={"Content-Type": "application/json"},
             timeout=timeout,
         )

@@ -30,14 +30,32 @@
        /api/auth/logout (server-side session invalidation), clear this
        origin's localStorage, and confirm.
 
+    4. Meet AI assistant invite — forward meet's SIGNED request (a JWS made
+       by meeting-api, naming the room and meeting-api's own DPoP key) to
+       POST /api/meet-assistant/delegations SAME-ORIGIN, with this session's
+       token and DPoP proof, and post the answer back. One Voice verifies the
+       request against Meet's JWKS and mints a short-lived, route-limited
+       token bound to meeting-api's key — useless to the browser that relays
+       it. The user's own token never leaves this origin on this path.
+
   Allowed parent origins are explicitly listed; we never use postMessage with
   targetOrigin "*". Add new witysk.org subdomains as they appear.
 -->
 <script>
 (function () {
   var ALLOWED_ORIGINS = [
-    "https://meet.witysk.org"
+    "https://meet.witysk.org",
+    "https://mail.witysk.org",
+    "https://docs.witysk.org"
     // add more trusted witysk.org subdomains here if needed
+  ];
+  // Origins that receive a token minted FOR them (iss/aud/email/amr/iat/jti,
+  // optional cnf.jkt — mail change requests OV-02/OV-03) instead of this
+  // origin's access token. Must match the backend's sso_token_audiences; meet
+  // is absent on purpose and keeps receiving the access token as before.
+  var SIBLING_TOKEN_ORIGINS = [
+    "https://mail.witysk.org",
+    "https://docs.witysk.org"
   ];
 
   // Shared with the SPA's TokenManager (same lock name, same origin) so a
@@ -216,12 +234,15 @@
       .then(function (d) { return _b64u(new Uint8Array(d)); });
   }
   function signGetProof(path, token) {
+    return signResourceProof("GET", path, token);
+  }
+  function signResourceProof(htm, path, token) {
     return Promise.all([_idbGetKey(), _sha256b64u(token)]).then(function (rs) {
       var rec = rs[0], ath = rs[1];
       if (!rec || !rec.privateKey || !rec.publicJwk) return null;
       var header = { typ: "dpop+jwt", alg: "ES256", jwk: rec.publicJwk };
       var payload = {
-        jti: _uuid(), htm: "GET",
+        jti: _uuid(), htm: htm,
         htu: _normalizeHtu(window.location.origin + path),
         iat: Math.floor(Date.now() / 1000),
         ath: ath,
@@ -298,6 +319,71 @@
     });
   }
 
+  // A token for ONE sibling origin (POST /api/auth/sso-token, OV-02); `jkt`
+  // binds it to that app's own DPoP key (OV-03). Resolves to the token or null.
+  function mintSiblingToken(accessToken, audience, jkt) {
+    var path = "/api/auth/sso-token";
+    var body = { audience: audience };
+    if (typeof jkt === "string" && jkt) body.dpop_jkt = jkt;
+    return signResourceProof("POST", path, accessToken).then(function (dpop) {
+      var headers = { "Content-Type": "application/json", "Authorization": "Bearer " + accessToken };
+      if (dpop) headers["DPoP"] = dpop;
+      return fetch(path, {
+        method: "POST", headers: headers, body: JSON.stringify(body), credentials: "include",
+      });
+    }).then(function (r) {
+      return r.json().catch(function () { return null; }).then(function (j) {
+        return r.ok && j && typeof j.token === "string" ? j.token : null;
+      });
+    }).catch(function () { return null; });
+  }
+
+  // Meet AI assistant (4. above). Only meet may ask, and only with a
+  // compact JWS; One Voice does every real check.
+  var DELEGATE_ORIGINS = ["https://meet.witysk.org"];
+  var DELEGATE_PATH = "/api/meet-assistant/delegations";
+  var JWS_RE = /^[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}$/;
+  function delegate(request) {
+    return getFreshSnapshot().then(function (snap) {
+      var token = snap.access_token;
+      if (!token) return { status: 401, json: { detail: "Not signed in to TI One Voice." } };
+      return signResourceProof("POST", DELEGATE_PATH, token).then(function (dpop) {
+        var headers = { "Content-Type": "application/json", "Authorization": "Bearer " + token };
+        if (dpop) headers["DPoP"] = dpop;
+        return fetch(DELEGATE_PATH, {
+          method: "POST", headers: headers, body: JSON.stringify({ request: request }), credentials: "include",
+        });
+      }).then(function (r) {
+        return r.json().catch(function () { return null; }).then(function (j) {
+          return { status: r.status, json: j };
+        });
+      });
+    }).catch(function () { return { status: 0, json: null }; });
+  }
+
+  // What a given parent receives: sibling origins get a token minted for them
+  // (never this origin's access token); everyone else the snapshot as before.
+  function payloadFor(origin, jkt) {
+    return snapshotWithProfile().then(function (payload) {
+      if (SIBLING_TOKEN_ORIGINS.indexOf(origin) === -1) return payload;
+      if (!payload.access_token) return payload;
+      return mintSiblingToken(payload.access_token, origin, jkt).then(function (sibling) {
+        var out = Object.assign({}, payload, { access_token: sibling });
+        if (!sibling) out.sso_error = "token_unavailable";
+        return out;
+      });
+    });
+  }
+
+  // The embedding page's origin (the iframe's referrer), when it is a sibling
+  // app; used only to pick which on-load push to make.
+  function siblingParentOrigin() {
+    try {
+      var o = new URL(document.referrer).origin;
+      return SIBLING_TOKEN_ORIGINS.indexOf(o) !== -1 ? o : null;
+    } catch (e) { return null; }
+  }
+
   function send(origin, payload) {
     try {
       window.parent.postMessage(Object.assign({ type: "witysk-sso" }, payload), origin);
@@ -313,9 +399,15 @@
   }
 
   // On load, hand a FRESH token (plus profile, best-effort) to every allowed
-  // parent (sign-in bootstrap).
+  // parent (sign-in bootstrap). Sibling origins never receive the snapshot's
+  // access token: the parent named by the referrer gets a token minted for it,
+  // and any sibling can ask with "witysk-sso-request".
   snapshotWithProfile().then(function (payload) {
-    ALLOWED_ORIGINS.forEach(function (o) { send(o, payload); });
+    ALLOWED_ORIGINS.forEach(function (o) {
+      if (SIBLING_TOKEN_ORIGINS.indexOf(o) === -1) send(o, payload);
+    });
+    var sibling = siblingParentOrigin();
+    if (sibling) payloadFor(sibling, null).then(function (p) { send(sibling, p); });
   });
 
   // Respond to runtime messages from a parent.
@@ -325,7 +417,8 @@
 
     // Polling: parent asks us to re-send a fresh token.
     if (ev.data.type === "witysk-sso-request") {
-      snapshotWithProfile().then(function (payload) { send(ev.origin, payload); });
+      // A sibling app may name its DPoP key thumbprint to get a bound token (OV-03).
+      payloadFor(ev.origin, ev.data.dpop_jkt).then(function (payload) { send(ev.origin, payload); });
       return;
     }
 
@@ -349,6 +442,21 @@
       }
       proxiedFetch(path).then(function (r) {
         send(ev.origin, { fetch_id: reqId, fetch_status: r.status, fetch_json: r.json });
+      });
+      return;
+    }
+
+    // Meet AI assistant invite: forward meet's signed request (4. above).
+    if (ev.data.type === "witysk-sso-delegate") {
+      var delId = typeof ev.data.id === "string" ? ev.data.id : null;
+      var req = typeof ev.data.request === "string" ? ev.data.request : "";
+      if (!delId) return;
+      if (DELEGATE_ORIGINS.indexOf(ev.origin) === -1 || req.length > 8192 || !JWS_RE.test(req)) {
+        send(ev.origin, { delegate_id: delId, delegate_status: 0, delegate_json: null });
+        return;
+      }
+      delegate(req).then(function (r) {
+        send(ev.origin, { delegate_id: delId, delegate_status: r.status, delegate_json: r.json });
       });
       return;
     }

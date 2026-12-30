@@ -735,6 +735,18 @@ class ChatMessage(Base):
     attachment_name: Mapped[str | None] = mapped_column(String)
     attachment_size: Mapped[int | None] = mapped_column(Integer)
     sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+    # Meet AI assistant (docs/AI_ASSISTANT.md). `kind` is "chat" for every
+    # message people type (the only kind before the assistant existed),
+    # "transcript" for a live transcript line, "assistant" for an answer
+    # balloon and "notice" for the assistant's join/leave/status lines.
+    kind: Mapped[str] = mapped_column(String, nullable=False, default="chat")
+    # JSON: speaker/utterance data of a transcript line (and its original
+    # wording once corrected), cards/sources/state of an answer.
+    meta_json: Mapped[str | None] = mapped_column(String)
+    # Last change after the first write (transcript correction, a streamed
+    # answer growing): readers sync on it (GET .../chat/sync).
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    assistant_session_id: Mapped[str | None] = mapped_column(String, index=True)
 
     # History query is `WHERE meeting_id=? ORDER BY sent_at DESC LIMIT 1000`.
     # The single-column indexes above each cover one half; this composite is
@@ -803,3 +815,32 @@ class SecurityEvent(Base):
 # Import Meet++ models last so they register on Base before create_all runs.
 # Placed here (rather than in main.py) so any import of app.models gets them.
 from app.meetpp import models as _meetpp_models  # noqa: E402,F401
+
+
+class AssistantSession(Base):
+    """The TI Assistant in one meeting (docs/AI_ASSISTANT.md).
+
+    At most one row per meeting is live (status starting/active/stopping;
+    enforced by a partial unique index in db.lightweight_migrate). The
+    inviter's delegated One Voice token and the DPoP key it is bound to are
+    NEVER stored here: they live in meeting-api's memory only (see
+    app/assistant/delegation.py), so a restart ends the session and the
+    inviter invites again."""
+    __tablename__ = "assistant_sessions"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)  # ULID
+    meeting_id: Mapped[str] = mapped_column(ForeignKey("meetings.id"), nullable=False, index=True)
+    room_name: Mapped[str] = mapped_column(String, nullable=False)
+    # pending → starting → active → stopping → ended (or failed)
+    status: Mapped[str] = mapped_column(String, nullable=False, default="pending")
+    inviter_sub: Mapped[str] = mapped_column(String, nullable=False)
+    inviter_identity: Mapped[str] = mapped_column(String, nullable=False)
+    inviter_name: Mapped[str] = mapped_column(String, nullable=False, default="")
+    # LiveKit identity of the assistant participant.
+    identity: Mapped[str] = mapped_column(String, nullable=False)
+    delegation_id: Mapped[str | None] = mapped_column(String)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    end_reason: Mapped[str | None] = mapped_column(String)
+    last_error: Mapped[str | None] = mapped_column(String)

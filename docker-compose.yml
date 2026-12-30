@@ -312,6 +312,8 @@ services:
       STT_DEGRADE_MODEL: "${STT_DEGRADE_MODEL:-base}"
       STT_THREADS: "${STT_THREADS:-2}"
       STT_COMPUTE_TYPE: "${STT_COMPUTE_TYPE:-int8}"
+      # AI assistant: the language it transcribes (docs/AI_ASSISTANT.md).
+      ASSISTANT_STT_LANGUAGE: "${ASSISTANT_STT_LANGUAGE:-en}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     expose:

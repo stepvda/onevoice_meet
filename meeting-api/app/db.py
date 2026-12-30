@@ -194,6 +194,13 @@ def lightweight_migrate() -> None:
                 # HTMLVideoElement.duration. NULL for legacy items.
                 ("duration_seconds", "ALTER TABLE playback_items ADD COLUMN duration_seconds REAL"),
             )),
+            ("chat_messages", (
+                # Meet AI assistant: transcript lines, answers, notices.
+                ("kind", "ALTER TABLE chat_messages ADD COLUMN kind TEXT DEFAULT 'chat' NOT NULL"),
+                ("meta_json", "ALTER TABLE chat_messages ADD COLUMN meta_json TEXT"),
+                ("updated_at", "ALTER TABLE chat_messages ADD COLUMN updated_at DATETIME"),
+                ("assistant_session_id", "ALTER TABLE chat_messages ADD COLUMN assistant_session_id TEXT"),
+            )),
             ("users", (
                 ("totp_secret", "ALTER TABLE users ADD COLUMN totp_secret TEXT"),
                 ("totp_enabled", "ALTER TABLE users ADD COLUMN totp_enabled BOOLEAN DEFAULT 0 NOT NULL"),
@@ -239,6 +246,17 @@ def lightweight_migrate() -> None:
             # Meet++: composite indexes are declared on the models and created
             # by create_all(), so the migration only adds the partial unique
             # index that a model cannot express portably across create_all runs.
+            # Chat sync (GET /rooms/{room}/chat/sync): changed rows per meeting.
+            "CREATE INDEX IF NOT EXISTS ix_chat_messages_meeting_updated "
+            "ON chat_messages (meeting_id, updated_at)",
+            "CREATE INDEX IF NOT EXISTS ix_chat_messages_updated_at "
+            "ON chat_messages (updated_at)",
+            "CREATE INDEX IF NOT EXISTS ix_chat_messages_assistant_session_id "
+            "ON chat_messages (assistant_session_id)",
+            # Meet AI assistant: one live assistant per meeting (Q-3).
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_assistant_sessions_live "
+            "ON assistant_sessions (meeting_id) "
+            "WHERE status IN ('pending','starting','active','stopping')",
             "CREATE UNIQUE INDEX IF NOT EXISTS ux_meetpp_sessions_live "
             "ON meetpp_sessions (meeting_id) "
             "WHERE status IN ('setup','running','paused','finalising')",
