@@ -446,22 +446,26 @@ class AskIn(BaseModel):
     message_id: int | None = None
     # The transcript line the spoken question came from.
     line_id: int | None = None
+    # Started at a pause, before the question is known to be over: no chat
+    # balloon, and the agent must confirm or cancel it (ask.confirm_spec).
+    speculative: bool = False
 
 
 @internal.post("/{aid}/ask")
 async def internal_ask(aid: str, body: AskIn, db: Session = Depends(get_db)):
     """Start the answer (it runs to its end whatever happens to this
     request) and stream its speakable text to the agent:
-    data: {"type":"start","message_id":…} / {"type":"text","text":…} /
+    data: {"type":"start","message_id":…,"spec_id":…} / {"type":"text","text":…} /
     {"type":"progress","label":…} / {"type":"done","message_id":…,"status":…}"""
     _live(db, aid)
+    q = body.model_dump(exclude={"speculative"})
     try:
-        run = ask.start_answer(aid, body.model_dump())
+        run = ask.start_answer(aid, q, speculative=body.speculative)
     except LookupError:
         raise HTTPException(status_code=410, detail="assistant session is not live") from None
 
     async def events():
-        yield f"data: {json.dumps({'type': 'start', 'message_id': run.row_id})}\n\n"
+        yield f"data: {json.dumps({'type': 'start', 'message_id': run.row_id, 'spec_id': run.spec_id})}\n\n"
         async for ev in ask.speech_events(run):
             yield f"data: {json.dumps(ev)}\n\n"
 
@@ -470,10 +474,42 @@ async def internal_ask(aid: str, body: AskIn, db: Session = Depends(get_db)):
     )
 
 
+class ConfirmIn(BaseModel):
+    identity: str = Field(min_length=1, max_length=200)
+    name: str = Field(default="", max_length=200)
+    text: str = Field(min_length=1, max_length=8000)
+    line_id: int | None = None
+
+
+@internal.post("/{aid}/answers/spec/{spec_id}/confirm")
+def internal_spec_confirm(aid: str, spec_id: str, body: ConfirmIn, db: Session = Depends(get_db)) -> dict:
+    """The question ended as the speculative answer guessed: keep it. 404 when
+    it expired or was cancelled — the agent then asks again."""
+    _live(db, aid)
+    run = ask.confirm_spec(aid, spec_id, body.model_dump())
+    if run is None:
+        raise HTTPException(status_code=404, detail="no such speculative answer")
+    return {"message_id": run.row_id, "status": run.status}
+
+
+@internal.post("/{aid}/answers/spec/{spec_id}/cancel")
+def internal_spec_cancel(aid: str, spec_id: str) -> dict:
+    return {"cancelled": ask.cancel_spec(aid, spec_id)}
+
+
 class SpeechIn(BaseModel):
     state: str = Field(pattern="^(speaking|interrupted|done|skipped|unavailable)$")
     first_audio_ms: int | None = None
     question_to_speech_ms: int | None = None
+    # Phase 0 timing from the agent (docs/AI_ASSISTANT_LATENCY.md):
+    # end of the question's speech → first answer audio, recognition time,
+    # ask → first text, whether an acknowledgement played, whether the
+    # answer was started speculatively.
+    speech_end_to_speech_ms: int | None = None
+    stt_ms: int | None = None
+    ask_to_text_ms: int | None = None
+    ack: bool | None = None
+    spec: bool | None = None
 
 
 @internal.post("/{aid}/answers/{message_id}/speech")
@@ -488,8 +524,10 @@ def internal_speech(aid: str, message_id: int, body: SpeechIn, db: Session = Dep
     if body.first_audio_ms is not None or body.question_to_speech_ms is not None:
         # ANS-3 measurements, in the log (docs/AI_ASSISTANT.md §Latency).
         log.info(
-            "ASSISTANT latency id=%s answer=%d first_audio_ms=%s question_to_speech_ms=%s",
-            aid, message_id, body.first_audio_ms, body.question_to_speech_ms,
+            "ASSISTANT latency id=%s answer=%d first_audio_ms=%s question_to_speech_ms=%s "
+            "speech_end_to_speech_ms=%s stt_ms=%s ask_to_text_ms=%s ack=%s spec=%s",
+            aid, message_id, body.first_audio_ms, body.question_to_speech_ms, body.speech_end_to_speech_ms,
+            body.stt_ms, body.ask_to_text_ms, body.ack, body.spec,
         )
     return {"ok": True}
 

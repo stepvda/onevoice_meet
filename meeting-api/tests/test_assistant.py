@@ -443,6 +443,113 @@ def test_typed_question_gets_a_streamed_answer_with_cards(api, env, meeting, mon
     assert card["type"] == "document" and card["id"] == 12 and card["url"].startswith(f"/api/v1/rooms/{meeting.room_name}/assistant/files/{aid}/document/documents-12?")
 
 
+def _ask_events(api, aid, body: dict) -> list[dict]:
+    path = f"/api/v1/internal/assistant/{aid}/ask"
+    raw, hh = internal(path, body)
+    with api.stream("POST", path, content=raw, headers=hh) as resp:
+        assert resp.status_code == 200
+        return [json.loads(line[5:]) for line in resp.iter_lines() if line.startswith("data:")]
+
+
+async def _no_conversation(assistant_id, method, path, **kw):
+    return None
+
+
+def test_speculative_answer_has_no_balloon_until_it_is_confirmed(api, env, meeting, monkeypatch):
+    ask._specs.clear()
+    aid = invite(api, env, meeting)
+
+    async def fake_stream(assistant_id, path, body, **kw):
+        kw["on_first_byte"]()
+        for piece in ["Yes, ", "the budget is approved."]:
+            yield piece
+
+    monkeypatch.setattr(onevoice, "stream_events", fake_stream)
+    monkeypatch.setattr(onevoice, "request_json", _no_conversation)
+    q = {"identity": "anon-5", "name": "Bea Guest", "text": "Chatbot, is the budget approved?", "source": "voice"}
+    events = _ask_events(api, aid, {**q, "speculative": True})
+    start, done = events[0], events[-1]
+    assert start["type"] == "start" and start["message_id"] is None and start["spec_id"]
+    assert done == {"type": "done", "message_id": None, "status": "done"}
+    assert "approved" in " ".join(e["text"] for e in events if e["type"] == "text")
+    h = room(meeting, "anon-5", "Bea Guest")
+    hist = lambda: api.get(f"/api/v1/rooms/{meeting.room_name}/chat/history", headers=h).json()["messages"]  # noqa: E731
+    assert not [m for m in hist() if m["kind"] == "assistant"]
+    # Confirmed with the final question: the balloon appears, already complete.
+    path = f"/api/v1/internal/assistant/{aid}/answers/spec/{start['spec_id']}/confirm"
+    raw, hh = internal(path, {**q, "line_id": 991})
+    r = api.post(path, content=raw, headers=hh)
+    assert r.status_code == 200, r.text
+    mid = r.json()["message_id"]
+    ans = [m for m in hist() if m["kind"] == "assistant"]
+    assert [a["id"] for a in ans] == [mid]
+    assert ans[0]["message"] == "Yes, the budget is approved." and ans[0]["meta"]["status"] == "done"
+    assert ans[0]["meta"]["question"]["text"] == q["text"]
+    # Only once.
+    raw, hh = internal(path, q)
+    assert api.post(path, content=raw, headers=hh).status_code == 404
+
+
+def test_cancelled_speculative_answer_closes_its_stream(api, env, meeting, monkeypatch):
+    import threading
+
+    ask._specs.clear()
+    aid = invite(api, env, meeting)
+    closed = threading.Event()
+
+    async def fake_stream(assistant_id, path, body, **kw):
+        try:
+            yield "Well, the flaws in "
+            await asyncio.sleep(30)
+            yield "never said."
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(onevoice, "stream_events", fake_stream)
+    monkeypatch.setattr(onevoice, "request_json", _no_conversation)
+    q = {"identity": "user-42", "name": "Chair Person", "text": "Chatbot, go and find the flaws in the", "source": "voice", "speculative": True}
+    out: dict = {}
+    t = threading.Thread(target=lambda: out.update(events=_ask_events(api, aid, q)))
+    t.start()
+    deadline = time.time() + 5
+    while not ask._specs and time.time() < deadline:
+        time.sleep(0.02)
+    spec_id = next(iter(ask._specs))
+    time.sleep(0.1)
+    path = f"/api/v1/internal/assistant/{aid}/answers/spec/{spec_id}/cancel"
+    raw, hh = internal(path, None)
+    assert api.post(path, content=raw, headers=hh).json() == {"cancelled": True}
+    t.join(5)
+    assert not t.is_alive() and closed.is_set()
+    events = out["events"]
+    assert events[-1] == {"type": "done", "message_id": None, "status": "cancelled"}
+    # (The agent holds a speculative answer's text back until it confirms.)
+    # Gone: a late confirm is refused, and the chat never saw it.
+    cpath = f"/api/v1/internal/assistant/{aid}/answers/spec/{spec_id}/confirm"
+    raw, hh = internal(cpath, {"identity": "user-42", "text": "x"})
+    assert api.post(cpath, content=raw, headers=hh).status_code == 404
+    msgs = api.get(f"/api/v1/rooms/{meeting.room_name}/chat/history", headers=room(meeting, "anon-1", "G")).json()["messages"]
+    assert not [m for m in msgs if m["kind"] == "assistant"]
+
+
+def test_only_the_first_answer_may_greet(api, env, meeting, monkeypatch):
+    aid = invite(api, env, meeting)
+    contexts: list[str] = []
+
+    async def fake_stream(assistant_id, path, body, **kw):
+        contexts.append(body["document_context"])
+        yield "It is on the agenda."
+
+    monkeypatch.setattr(onevoice, "stream_events", fake_stream)
+    monkeypatch.setattr(onevoice, "request_json", _no_conversation)
+    q = {"identity": "anon-5", "name": "Bea Guest", "text": "What is next?", "source": "voice"}
+    _ask_events(api, aid, q)
+    _ask_events(api, aid, {**q, "text": "And after that?"})
+    assert "a short hello is fine" in contexts[0] and "do not greet" not in contexts[0]
+    assert "do not greet anyone" in contexts[1]
+    assert "about 130 words a minute" in contexts[1] and "points back" in contexts[1]
+
+
 def test_card_file_links_are_signed(api, env, meeting, monkeypatch):
     from app.assistant import routes as aroutes
 
@@ -540,6 +647,38 @@ def test_correction_proposals_use_only_a_local_model(api, env, meeting, monkeypa
     raw, h = internal(path, {"participants": ["Stephane", "Bea"]})
     r = api.post(path, content=raw, headers=h).json()
     assert r["proposals"] == [{"line_id": lid, "text": "Bea will send the quote to Stephane", "changes": [{"from": "Steven", "to": "Stephane"}], "why": ["participant name"]}]
+
+
+def test_correction_calls_ask_for_the_batch_lane(monkeypatch):
+    seen: dict = {}
+
+    class FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"choices": [{"message": {"content": "{}"}}]}
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            seen["headers"] = headers
+            return FakeResp()
+
+    monkeypatch.setattr(settings, "assistant_llm_base_url", "https://one.witysk.org/ai/v1")
+    monkeypatch.setattr(settings, "assistant_llm_api_key", "k")
+    monkeypatch.setattr(settings, "assistant_llm_model", "m")
+    monkeypatch.setattr(correction.httpx, "AsyncClient", FakeClient)
+    assert asyncio.run(correction._complete([{"role": "user", "content": "x"}])) == "{}"
+    assert seen["headers"]["X-OVAI-Lane"] == "batch"
 
 
 def test_localonly_hosts():

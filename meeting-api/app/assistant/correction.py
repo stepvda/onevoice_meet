@@ -216,7 +216,13 @@ async def _complete(messages: list[dict]) -> str:
     async with httpx.AsyncClient(timeout=httpx.Timeout(LLM_TIMEOUT_S, connect=5.0)) as c:
         r = await c.post(
             f"{base}/chat/completions",
-            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+                # Self-correction is background work: the gateway runs it in
+                # the batch lane, which gives way to questions and answers.
+                "X-OVAI-Lane": "batch",
+            },
             json=payload,
         )
         r.raise_for_status()

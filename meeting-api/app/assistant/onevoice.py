@@ -195,10 +195,13 @@ async def upload_context(assistant_id: str, file_path: str, filename: str, conte
     return r.json()
 
 
-async def stream_events(assistant_id: str, path: str, body: dict, *, timeout_s: float = 600.0) -> AsyncIterator[Any]:
+async def stream_events(
+    assistant_id: str, path: str, body: dict, *, timeout_s: float = 600.0, on_first_byte=None
+) -> AsyncIterator[Any]:
     """POST an SSE endpoint and yield each `data:` payload, JSON-decoded
     (a text delta is a JSON string, an event a JSON object). Ends at
-    `[DONE]` or when the server closes."""
+    `[DONE]` or when the server closes. `on_first_byte()` is called at the
+    first line, a heartbeat comment included (timing)."""
     d = deleg.get(assistant_id)
     if d is None:
         raise DelegationGone("no delegated session")
@@ -215,6 +218,9 @@ async def stream_events(assistant_id: str, path: str, body: dict, *, timeout_s: 
                 raise OneVoiceError(f"One Voice {path} → {r.status_code}: {text}", r.status_code)
             data_lines: list[str] = []
             async for line in r.aiter_lines():
+                if on_first_byte is not None:
+                    on_first_byte()
+                    on_first_byte = None
                 if line.startswith(":"):
                     continue  # heartbeat comment
                 if line.startswith("data:"):

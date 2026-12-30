@@ -15,6 +15,12 @@ nothing here is a second assistant. meeting-api:
 
 Commands typed in the chat: `/compose …` writes a document (Word / PDF
 card), `/generate …` an image, `/generate video …` a video.
+
+Speculative answers (docs/AI_ASSISTANT_LATENCY.md, phase 2): the agent may
+start an answer at a pause in the question, before it knows the question is
+over. That run has no chat balloon and is never spoken until the agent
+confirms it with the final question; a cancelled or expired one closes its
+One Voice stream and leaves nothing behind.
 """
 from __future__ import annotations
 
@@ -23,6 +29,7 @@ import json
 import logging
 import re
 import time
+import uuid
 from dataclasses import dataclass, field
 
 import httpx
@@ -41,6 +48,7 @@ CONTEXT_CHARS = 24000
 HISTORY_TURNS = 12
 JOB_POLL_S = 5.0
 JOB_MAX_S = 4 * 3600.0
+SPEC_TTL_S = 30.0
 _BOUNDARY = re.compile(r"(?:\n|[.!?](?=\s)|[,;:](?=\s))")
 
 SPOKEN_ERROR = {
@@ -53,7 +61,7 @@ SPOKEN_ERROR = {
 @dataclass
 class AnswerRun:
     aid: str
-    row_id: int
+    row_id: int | None
     room: str
     question: dict
     raw: str = ""
@@ -67,15 +75,22 @@ class AnswerRun:
     spoken_upto: int = 0
     last_save: float = 0.0
     task: asyncio.Task | None = None
+    # A speculative run until the agent confirms it (row_id stays None).
+    spec_id: str | None = None
+    # Timing (monotonic): start, One Voice's first byte, first answer text.
+    t0: float = field(default_factory=time.monotonic)
+    t_first_byte: float | None = None
+    t_first_text: float | None = None
 
 
 _runs: dict[int, AnswerRun] = {}
+_specs: dict[str, AnswerRun] = {}
 
 
 # ─── request body ─────────────────────────────────────────────────────────
 
 
-def _meeting_context(db, sess: AssistantSession, m: Meeting, participants: list[str]) -> str:
+def _meeting_context(db, sess: AssistantSession, m: Meeting, participants: list[str], first: bool = True) -> str:
     rows = (
         db.query(ChatMessage)
         .filter(ChatMessage.meeting_id == m.id, ChatMessage.kind == "transcript")
@@ -101,7 +116,19 @@ def _meeting_context(db, sess: AssistantSession, m: Meeting, participants: list[
         "Everyone in the meeting hears your spoken answer and reads it in the chat, including guests "
         "without a TI One Voice account. Several people talk; the transcript below says who said what "
         "(most recent last). Answer the question put to you now, using the transcript as context. "
-        "Speak naturally and briefly — your answer is read aloud — and answer in English.\n"
+        "Speak naturally and briefly — your answer is read aloud — and answer in English. "
+        + (
+            "This is your first answer in this meeting: a short hello is fine. "
+            if first
+            else "You have already answered in this meeting: do not greet anyone or start with a name, "
+            "start with the answer itself. "
+        )
+        + "The name before the question says who asked it, not whom to greet. "
+        "When the question points back (\"answer that\", \"there was a question for you\", "
+        "\"what I just asked\"), the question meant is the asker's last words in the transcript. "
+        "When someone asks for a length (\"five minutes\", \"in detail\", \"a long summary\"), speak for that "
+        "long — about 130 words a minute — instead of briefly. Never say that you will look something up "
+        "unless you do it in this answer.\n"
         f"Participants: {who}\n\nTRANSCRIPT SO FAR:\n" + ("\n".join(lines) if lines else "(nothing said yet)")
     )
 
@@ -169,34 +196,88 @@ def route(text: str) -> tuple[str, str]:
 # ─── lifecycle of one answer ──────────────────────────────────────────────
 
 
-def start_answer(aid: str, question: dict) -> AnswerRun:
+def _question_meta(question: dict) -> dict:
+    return {
+        "text": (question.get("text") or "")[:2000],
+        "name": question.get("name"),
+        "identity": question.get("identity"),
+        "source": question.get("source") or "chat",
+        "message_id": question.get("message_id"),
+        "prompt": _prompt(question)[:4000],
+    }
+
+
+def _add_balloon(db, sess: AssistantSession, question: dict, status: str = "thinking") -> int:
+    reply_to = question.get("message_id") if question.get("source") != "voice" else None
+    if reply_to is not None and db.get(ChatMessage, reply_to) is None:
+        reply_to = None
+    meta = {"status": status, "cards": [], "question": _question_meta(question)}
+    return svc.add_row(db, sess, kind="assistant", text="", meta=meta, reply_to_id=reply_to).id
+
+
+def start_answer(aid: str, question: dict, *, speculative: bool = False) -> AnswerRun:
     db = SessionLocal()
     try:
         sess = db.get(AssistantSession, aid)
         if sess is None or sess.status != "active":
             raise LookupError("assistant not active")
-        reply_to = question.get("message_id") if question.get("source") != "voice" else None
-        if reply_to is not None and db.get(ChatMessage, reply_to) is None:
-            reply_to = None
-        meta = {
-            "status": "thinking",
-            "cards": [],
-            "question": {
-                "text": (question.get("text") or "")[:2000],
-                "name": question.get("name"),
-                "identity": question.get("identity"),
-                "source": question.get("source") or "chat",
-                "message_id": question.get("message_id"),
-                "prompt": _prompt(question)[:4000],
-            },
-        }
-        row = svc.add_row(db, sess, kind="assistant", text="", meta=meta, reply_to_id=reply_to)
-        run = AnswerRun(aid=aid, row_id=row.id, room=sess.room_name, question=question)
+        row_id = None if speculative else _add_balloon(db, sess, question)
+        run = AnswerRun(aid=aid, row_id=row_id, room=sess.room_name, question=question)
     finally:
         db.close()
-    _runs[run.row_id] = run
+    if speculative:
+        run.spec_id = uuid.uuid4().hex
+        _specs[run.spec_id] = run
+        asyncio.get_running_loop().call_later(SPEC_TTL_S, _expire_spec, run.spec_id)
+    else:
+        _runs[run.row_id] = run
     run.task = asyncio.create_task(_drive(run))
     return run
+
+
+def confirm_spec(aid: str, spec_id: str, question: dict) -> AnswerRun | None:
+    """The question really ended as the speculative run guessed: give the
+    run its chat balloon (filled with what it has so far) and keep it."""
+    run = _specs.get(spec_id)
+    if run is None or run.aid != aid:
+        return None
+    db = SessionLocal()
+    try:
+        sess = db.get(AssistantSession, aid)
+        if sess is None or sess.status != "active":
+            return None
+        _specs.pop(spec_id, None)
+        # The final question carries the transcript line the spoken text came from.
+        run.question = {**run.question, **{k: v for k, v in question.items() if v is not None}}
+        run.row_id = _add_balloon(db, sess, run.question, status=run.status)
+    finally:
+        db.close()
+    if run.task is not None and not run.task.done():
+        _runs[run.row_id] = run
+    _save(run, force=True)
+    log.info("ASSISTANT speculative id=%s answer=%d confirmed after %d ms", aid, run.row_id, _ms(run, time.monotonic()))
+    return run
+
+
+def cancel_spec(aid: str, spec_id: str, why: str = "cancelled") -> bool:
+    run = _specs.get(spec_id)
+    if run is None or run.aid != aid:
+        return False
+    _specs.pop(spec_id, None)
+    if run.task is not None and not run.task.done():
+        run.task.cancel()  # closes the One Voice stream, so the model stops too
+    log.info("ASSISTANT speculative id=%s %s after %d ms", aid, why, _ms(run, time.monotonic()))
+    return True
+
+
+def _expire_spec(spec_id: str) -> None:
+    run = _specs.get(spec_id)
+    if run is not None:
+        cancel_spec(run.aid, spec_id, "expired")
+
+
+def _ms(run: AnswerRun, t: float | None) -> int | None:
+    return None if t is None else int((t - run.t0) * 1000)
 
 
 def _save(run: AnswerRun, *, force: bool = False) -> None:
@@ -205,6 +286,8 @@ def _save(run: AnswerRun, *, force: bool = False) -> None:
         return
     run.last_save = now
     run.display, run.cards = cards.parse(run.raw)
+    if run.row_id is None:
+        return  # speculative: no balloon until the agent confirms it
     db = SessionLocal()
     try:
         row = db.get(ChatMessage, run.row_id)
@@ -268,8 +351,8 @@ async def _drive(run: AnswerRun) -> None:
             sess = db.get(AssistantSession, run.aid)
             m = db.get(Meeting, sess.meeting_id)
             participants = await _participant_names(sess.room_name)
-            context = _meeting_context(db, sess, m, participants)
             history = _history(db, run.aid)
+            context = _meeting_context(db, sess, m, participants, first=not history)
             title = m.display_title
         finally:
             db.close()
@@ -318,6 +401,9 @@ async def _drive(run: AnswerRun) -> None:
             run.status = "done"
         if run.progress and run.status == "done" and not run.progress.get("background"):
             run.progress = None
+    except asyncio.CancelledError:
+        run.status = "cancelled"  # a speculative answer the question did not need
+        raise
     except onevoice.DelegationGone:
         run.status, run.error = "error", "gone"
         run.raw = (run.raw + "\n\n" if run.raw else "") + SPOKEN_ERROR["gone"]
@@ -330,11 +416,18 @@ async def _drive(run: AnswerRun) -> None:
             run.raw = SPOKEN_ERROR["down"]
             _emit(run, {"type": "text", "text": SPOKEN_ERROR["down"]})
     finally:
-        if run.status != "error":
+        if run.status not in ("error", "cancelled"):
             _feed_speech(run, final=True)
         _save(run, force=True)
         _emit(run, {"type": "done", "message_id": run.row_id, "status": run.status})
-        _runs.pop(run.row_id, None)
+        if run.row_id is not None:
+            _runs.pop(run.row_id, None)
+        # Phase 0 timing, in the log next to the agent's `ASSISTANT latency`.
+        log.info(
+            "ASSISTANT timing id=%s answer=%s spec=%s mode=%s first_byte_ms=%s first_text_ms=%s total_ms=%s chars=%d status=%s",
+            run.aid, run.row_id, "yes" if run.spec_id else "no", mode, _ms(run, run.t_first_byte),
+            _ms(run, run.t_first_text), _ms(run, time.monotonic()), len(run.display or run.raw), run.status,
+        )
 
 
 _CONVERT_RE = re.compile(r"\[CONVERT_TO_(DOCX|PDF|MD):(\d+)\]")
@@ -361,8 +454,14 @@ async def _run_converts(run: AnswerRun) -> None:
 
 
 async def _consume(run: AnswerRun, path: str, body: dict) -> None:
-    async for ev in onevoice.stream_events(run.aid, path, body):
+    def first_byte() -> None:
+        if run.t_first_byte is None:
+            run.t_first_byte = time.monotonic()
+
+    async for ev in onevoice.stream_events(run.aid, path, body, on_first_byte=first_byte):
         if isinstance(ev, str):
+            if run.t_first_text is None:
+                run.t_first_text = time.monotonic()
             if run.status == "thinking":
                 run.status = "streaming"
                 _progress(run, None)
