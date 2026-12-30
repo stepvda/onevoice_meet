@@ -283,7 +283,18 @@ class AssistantQuestion(BaseModel):
     text: str = Field(min_length=1, max_length=8000)
 
 
-def _assistant_services() -> AssistantServices:
+_turn_detector: list = []  # loaded once, at the first assistant (Smart Turn, ~9 MB)
+
+
+async def _smart_turn():
+    if not _turn_detector:
+        from .assistant import turn as turn_mod
+
+        _turn_detector.append(await asyncio.to_thread(turn_mod.load))
+    return _turn_detector[0]
+
+
+def _assistant_services(turn=None) -> AssistantServices:
     services = state.services
     return AssistantServices(
         http=state.http,
@@ -291,6 +302,7 @@ def _assistant_services() -> AssistantServices:
         vad=services.vad,
         tier2=state.tier2,
         offload=services.offload,
+        turn=turn,
     )
 
 
@@ -313,7 +325,7 @@ async def start_assistant(body: AssistantStart) -> dict:
         display_name=body.display_name,
         wake_name=body.wake_name,
         inviter_identity=body.inviter_identity,
-        services=_assistant_services(),
+        services=_assistant_services(await _smart_turn()),
         tts_engine=body.tts.engine,
         tts_voice=body.tts.voice,
         correction=body.correction,

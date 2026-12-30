@@ -11,7 +11,19 @@
 * Addressed (LIS-2..4, LIS-6): the wake name at the start or end of an
   utterance; then, for FOLLOW_UP_S, the same person without the name as long
   as nobody else talks (cross-talk closes the window). Typed questions come
-  from meeting-api.
+  from meeting-api. The name with nothing after it, or with a pointer back
+  ("there was a question for you"), takes the same person's earlier words of
+  the last minute as the question; a question that stops on "the", "and"…
+  waits MERGE_WAIT_S for the rest of the sentence.
+* End of turn and speculation (docs/AI_ASSISTANT_LATENCY.md, phase 2): at a
+  PAUSE_MS pause, Smart Turn (turn.py) reads the utterance. Finished closes it
+  at SHORT_END_MS of silence, unfinished waits LONG_END_MS for the rest. A
+  likely-finished pause is recognised at once (the text is reused when the
+  utterance closes there), and when that text is a question for the
+  assistant, the answer starts before the question is known to be over: it
+  is spoken only after the final text matches (confirmed), else cancelled.
+* While the answer is not ready, a pre-synthesised "One moment." after
+  ACK_AFTER_S, and "Let me look that up." when it searches (once each).
 * Answer: meeting-api's /ask streams speakable text; sentences are
   synthesised (Kokoro am_michael by default) and played while the next is
   synthesised (ANS-3).
@@ -31,6 +43,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 from collections import deque
@@ -47,12 +60,41 @@ from ..poster import dumps, sign_request
 from ..stt import STTResult, blocklist_match, tail_text
 from ..tier2 import Tier2Busy, Tier2Client, Tier2Error, build_tier2_prompt, degenerate_reason
 from ..worker import STTWorker, WorkItem
+from . import turn as turn_mod
 from . import wake
 from .speech import SentenceChunker, Speaker, wav_to_pcm
 
 log = logging.getLogger("meetpp.assistant")
 
-FOLLOW_UP_S = 10.0
+# The person who asked last may go on without the name for this long, as
+# long as nobody else talks (C2: 10 s was too short).
+FOLLOW_UP_S = 30.0
+PAUSE_MS = 300
+SHORT_END_MS = 500
+LONG_END_MS = 2000
+MERGE_WAIT_S = 2.0
+POINTER_BACK_S = 60.0
+ACK_AFTER_S = 0.7
+SPEC_START_WAIT_S = 10.0
+# Self-correction gives way to questions (it shares the model), and runs at
+# most this often; its window (correction.py, 60 s) still covers every line.
+CORRECTION_EVERY_S = 30.0
+# A question that ends on one of these is not finished (C3).
+CONTINUATION = frozenset(
+    "and or but the a an of to for with from by into my your our their his her its these those "
+    "if because than um uh er erm which whose".split()
+)
+_POINTER_BACK = re.compile(
+    r"^(?:(?:so|well|hey|ok|okay|and)\s+)?(?:"
+    r"there (?:was|is) (?:a |one )?question(?: for you)?"
+    r"|(?:can you |could you |would you |please )?answer (?:that|this|it|the question|my question|me)"
+    r"|(?:did you )?(?:hear|get) (?:that|me|the question|my question)"
+    r"|what i (?:just )?(?:asked|said)"
+    r"|(?:i|we) (?:just )?asked you(?: something| a question)?"
+    r"|you were asked(?: something| a question)?"
+    r"|(?:the|my) question"
+    r")\b"
+)
 # Said to it, but not a question: nothing to answer.
 NOT_A_QUESTION = {
     "stop", "stop talking", "stop it", "be quiet", "quiet", "shut up", "enough", "thanks", "thank you",
@@ -67,6 +109,25 @@ STATUS_HEARTBEAT_S = 30.0
 ASK_TIMEOUT_S = 900.0
 RECONNECT_BACKOFF_S = (1.0, 2.0, 5.0, 10.0, 20.0)
 IGNORED_PREFIXES = ("ai-assistant-", "meetpp-", "composite-", "egress-", "EG_", "viewer-", "playback", "recorder")
+
+
+def ends_open(text: str) -> bool:
+    """The words stop mid-sentence: "go and find the flaws in the"."""
+    t = (text or "").rstrip()
+    if t.endswith(("...", "…", ",", "-", "–", "—")):
+        return True
+    toks = wake.tokens(t)
+    return bool(toks) and toks[-1] in CONTINUATION
+
+
+def points_back(text: str) -> bool:
+    """"there was a question for you", "answer that": the question is earlier."""
+    toks = wake.tokens(text)
+    return 0 < len(toks) <= 7 and bool(_POINTER_BACK.match(" ".join(toks)))
+
+
+def same_words(a: str, b: str) -> bool:
+    return wake.tokens(a) == wake.tokens(b)
 
 
 def _is_standard(p) -> bool:
@@ -143,6 +204,9 @@ class Question:
     message_id: int | None = None
     line_id: int | None = None
     at: float = field(default_factory=time.monotonic)  # when the question was complete
+    speech_end: float | None = None  # when its speech ended (monotonic), for the timing
+    stt_ms: int | None = None  # utterance closed → text known
+    spec: dict | None = None  # the speculative answer it confirms
 
 
 @dataclass
@@ -159,6 +223,7 @@ class AssistantServices:
     ws_url_override: str = config.LIVEKIT_WS_URL_INTERNAL
     clock: Callable[[], float] = time.monotonic
     language: str = config.ASSISTANT_LANGUAGE
+    turn: Any = None  # turn.SmartTurn, or None: the silence alone ends a turn
 
 
 class AssistantSession:
@@ -180,6 +245,9 @@ class AssistantSession:
         meeting_title: str = "",
         api: AssistantApi | None = None,
         speaker: Speaker | None = None,
+        speculate: bool = config.ASSISTANT_SPECULATE,
+        ack_phrase: str = config.ASSISTANT_ACK_PHRASE,
+        tool_phrase: str = config.ASSISTANT_TOOL_PHRASE,
     ) -> None:
         self.aid = aid
         self.room_name = room
@@ -215,13 +283,27 @@ class AssistantSession:
         self._lines: deque[dict] = deque(maxlen=400)  # {"id", "identity", "text", "t_end", "audio", "at"}
         self._transcript = ""
         self._correcting = False
+        self._last_correction = float("-inf")
+        self.speculate = speculate
+        # "|" separates phrases that take turns ("One moment.|Let me see.").
+        self._phrases = {k: [x.strip() for x in (v or "").split("|") if x.strip()]
+                         for k, v in (("ack", ack_phrase), ("tool", tool_phrase))}
+        self._fillers: dict[str, list[tuple[np.ndarray, int, str]]] = {}
+        self._filler_turn: dict[str, int] = {}
+        self._spec: dict | None = None  # the speculative answer in flight
+        self._spec_stt: dict[str, dict] = {}  # track sid → recognition started at a pause
+        self._pending: dict | None = None  # a half sentence waiting for the rest
+        self._answered_upto = float("-inf")  # lines before this were asked already
         # metrics
         self.lines_posted = 0
         self.answers = 0
         self.interruptions = 0
         self.echo_dropped = 0
         self.corrections = 0
+        self.speculative = 0
+        self.speculative_used = 0
         self.question_to_speech_ms: list[int] = []
+        self.speech_end_to_speech_ms: list[int] = []
 
     # ── lifecycle ─────────────────────────────────────────────────────────
     async def start(self) -> None:
@@ -239,6 +321,7 @@ class AssistantSession:
         self._spawn(self._answer_loop())
         self._spawn(self._barge_loop())
         self._spawn(self._context_loop())
+        self._spawn(self._prepare_fillers())
         log.info("ASSISTANT join aid=%s room=%s identity=%s tts=%s/%s", self.aid, self.room_name, self.identity, self.tts_engine, self.tts_voice)
 
     async def close(self) -> None:
@@ -246,6 +329,11 @@ class AssistantSession:
             return
         self.closed = True
         self.speaker.interrupt()
+        if self._spec is not None:
+            self._drop_spec(self._spec)
+        if self._pending is not None:
+            self._pending["handle"].cancel()
+            self._pending = None
         if self._answer_task is not None:
             self._answer_task.cancel()
         for t in list(self._tasks):
@@ -286,6 +374,10 @@ class AssistantSession:
             "first_audio_ms_p50": p50(self.speaker.first_audio_ms),
             "synth_ms_p50": p50(self.speaker.synth_ms),
             "question_to_speech_ms_p50": p50(self.question_to_speech_ms),
+            "speech_end_to_speech_ms_p50": p50(self.speech_end_to_speech_ms),
+            "speculative": self.speculative,
+            "speculative_used": self.speculative_used,
+            "smart_turn_ms_p50": p50(getattr(self.services.turn, "ms", None) or []),
             "failed": self.failed,
         }
 
@@ -394,11 +486,16 @@ class AssistantSession:
             on_utterance=self._on_utterance,
             clock=self._clock,
             offload=self.services.offload,
+            # Without Smart Turn nothing tells a final pause from any other:
+            # no pause hook (and no speculation), the 800 ms decides.
+            pause_ms=PAUSE_MS if self.services.turn is not None else 0,
+            on_pause=self._on_pause,
         )
         self.consumers[pub.sid] = c
         c.start()
 
     def _stop_consumer(self, track_sid: str) -> None:
+        self._spec_stt.pop(track_sid, None)
         c = self.consumers.pop(track_sid, None)
         if c is not None:
             self._spawn(c.stop(flush=True))
@@ -441,10 +538,35 @@ class AssistantSession:
         if self.closed:
             return
         uid = uuid.uuid4().hex
-        self._spawn(self._recognise(c.identity, c.name, utt.audio, t_start, t_end, uid, self._clock()))
+        done_at = self._clock()
+        # When the speech ended: the closing silence's start, in the
+        # monotonic clock (bounded: a test or a clock jump gives nonsense).
+        speech_end = done_at
+        ss = getattr(utt, "silence_start", None)
+        if ss is not None:
+            ended_wall = t_end - (utt.end_sample - ss) / 16000.0
+            speech_end = min(done_at, max(done_at - 3.0, done_at - (time.time() - ended_wall)))
+        # The recognition started at this utterance's final pause, if the
+        # audio is the same (no speech after it): its text is the line's.
+        rec = self._spec_stt.pop(c.track_sid, None)
+        early = None
+        if (rec is not None and rec["start"] == getattr(utt, "start_sample", None) and rec["silence"] == ss
+                and rec["n"] == len(utt.audio)):
+            early = rec["task"]
+        self._spawn(self._recognise(c.identity, c.name, utt.audio, t_start, t_end, uid, done_at,
+                                    speech_end=speech_end, early=early))
 
-    async def _recognise(self, identity: str, name: str, audio: np.ndarray, t_start: float, t_end: float, uid: str, done_at: float) -> None:
-        text, stt = await self._transcribe(identity, name, audio, t_start, t_end, uid)
+    async def _recognise(self, identity: str, name: str, audio: np.ndarray, t_start: float, t_end: float, uid: str,
+                         done_at: float, speech_end: float | None = None, early: asyncio.Future | None = None) -> None:
+        text = stt = ""
+        if early is not None:
+            try:
+                text, stt = await early
+            except Exception:  # noqa: BLE001 — recognise it the usual way
+                text = ""
+        if not text:
+            text, stt = await self._transcribe(identity, name, audio, t_start, t_end, uid)
+        stt_ms = max(0, int((self._clock() - done_at) * 1000))
         if not text:
             return
         if blocklist_match(text):
@@ -468,11 +590,137 @@ class AssistantSession:
             self._lines.append({"id": line_id, "identity": identity, "text": text, "t_end": t_end,
                                 "audio": audio, "at": self._clock()})
             self._prune_audio()
-        self._consider(identity, name, text, line_id, done_at)
-        if line_id and self.correction and not self._correcting:
+        self._consider(identity, name, text, line_id, done_at, speech_end=speech_end, stt_ms=stt_ms)
+        if line_id and self.correction and self._may_correct():
             self._spawn(self._correct(line_id))
 
-    async def _transcribe(self, identity, name, audio, t_start, t_end, uid) -> tuple[str, str]:
+    def _may_correct(self) -> bool:
+        """Not while a question waits or is answered, and at most every
+        CORRECTION_EVERY_S (it shares the model with the answers)."""
+        if (self._correcting or self._current is not None or self._spec is not None or self._pending is not None
+                or not self._questions.empty()):
+            return False
+        now = self._clock()
+        if now - self._last_correction < CORRECTION_EVERY_S:
+            return False
+        self._last_correction = now
+        return True
+
+    # ── end of turn, speculation (phase 2) ────────────────────────────────
+    def _on_pause(self, c: TrackConsumer, pause, silence_wall: float) -> None:
+        if self.closed:
+            return
+        self._spawn(self._pause_turn(c, pause))
+
+    @staticmethod
+    def _still_paused(c: TrackConsumer, seg, pause) -> bool:
+        return seg is not None and c.segmenter is seg and getattr(seg, "pause_start", None) == pause.silence_start
+
+    async def _pause_turn(self, c: TrackConsumer, pause) -> None:
+        seg = c.segmenter
+        old = self._spec
+        if old is not None and old["track"] == c.track_sid and old["silence"] != pause.silence_start:
+            self._drop_spec(old)  # the speaker went on after that guess
+        turn = self.services.turn
+        if turn is None:
+            return
+        p = await asyncio.to_thread(turn.probability, pause.audio)
+        if p is None or not self._still_paused(c, seg, pause):
+            return  # no verdict, or the speaker went on: the 800 ms default stays
+        if p < turn_mod.INCOMPLETE:
+            seg.set_end_silence(LONG_END_MS, pause.silence_start)  # wait for the rest of the sentence
+            return
+        if p >= turn_mod.COMPLETE:
+            seg.set_end_silence(SHORT_END_MS, pause.silence_start)
+        tier2 = self.services.tier2
+        if not self.speculate or tier2 is None or not tier2.up:
+            return
+        # Tier 2 only: a guess is not worth turn's CPU (the close recognises it anyway).
+        task = asyncio.ensure_future(
+            self._transcribe(c.identity, c.name, pause.audio, 0.0, 0.0, uuid.uuid4().hex, tier1=False))
+        rec = {"start": pause.start_sample, "silence": pause.silence_start, "n": len(pause.audio), "task": task}
+        self._spec_stt[c.track_sid] = rec
+        try:
+            text, _stt = await task
+        except Exception:  # noqa: BLE001
+            return
+        if not text or self._spec_stt.get(c.track_sid) is not rec:
+            return  # already closed (its line uses this text) or replaced by a later pause
+        if ends_open(text):
+            if self._still_paused(c, seg, pause):
+                seg.set_end_silence(LONG_END_MS, pause.silence_start)
+            return
+        self._maybe_speculate(c, pause, text)
+
+    def _would_address(self, identity: str, text: str) -> str | None:
+        """The question in `text` if it were said now — no side effects."""
+        m = wake.match_wake_name(text, self.wake_name)
+        if m.matched:
+            q = wake.strip_wake_name(text, m)
+        else:
+            f, last = self._follow, self._last_human
+            if f is None or self._clock() > f["until"] or f["identity"] != identity:
+                return None
+            if last is not None and last[0] != identity and last[1] > f["until"] - FOLLOW_UP_S:
+                return None
+            q = text
+        toks = wake.tokens(q)
+        if len(toks) < 2 or " ".join(toks) in NOT_A_QUESTION or ends_open(q) or points_back(q):
+            return None
+        return q
+
+    def _maybe_speculate(self, c: TrackConsumer, pause, text: str) -> None:
+        if (self._spec is not None or self._current is not None or self._pending is not None
+                or not self._questions.empty() or self.closed):
+            return
+        q = self._would_address(c.identity, text)
+        if q is None:
+            return
+        spec = {"identity": c.identity, "name": c.name, "text": q, "track": c.track_sid, "silence": pause.silence_start,
+                "spec_id": None, "cancelled": False, "events": asyncio.Queue(), "t0": self._clock()}
+        body = {"identity": c.identity, "name": c.name, "text": q, "source": "voice", "speculative": True}
+        spec["reader"] = self._spawn(self._spec_reader(spec, body))
+        self._spec = spec
+        self.speculative += 1
+
+    async def _spec_reader(self, spec: dict, body: dict) -> None:
+        """Buffer the speculative answer's events; nothing is spoken from here."""
+        try:
+            async for ev in self.api.ask(body):
+                if ev.get("type") == "start":
+                    spec["spec_id"] = ev.get("spec_id")
+                    if spec["cancelled"]:
+                        if spec["spec_id"]:
+                            self._spawn(self._cancel_remote(spec["spec_id"]))
+                        return
+                spec["events"].put_nowait(ev)
+                if ev.get("type") == "done":
+                    return
+        except SessionGone:
+            return
+        except Exception as exc:  # noqa: BLE001 — the question is asked the usual way
+            log.info("ASSISTANT aid=%s speculative answer failed: %s", self.aid, type(exc).__name__)
+        finally:
+            spec["events"].put_nowait({"type": "_end"})
+
+    def _drop_spec(self, spec: dict) -> None:
+        spec["cancelled"] = True
+        if self._spec is spec:
+            self._spec = None
+        if spec.get("spec_id"):
+            self._spawn(self._cancel_remote(spec["spec_id"]))
+            reader = spec.get("reader")
+            if reader is not None and not reader.done():
+                reader.cancel()
+        # (no id yet: the reader cancels it when the start event arrives)
+
+    async def _cancel_remote(self, spec_id: str) -> None:
+        try:
+            await self.api.call("POST", f"/answers/spec/{spec_id}/cancel", {})
+        except SessionGone:
+            pass
+
+    async def _transcribe(self, identity, name, audio, t_start, t_end, uid, tier1: bool = True) -> tuple[str, str]:
         dur = len(audio) / 16000.0
         tier2 = self.services.tier2
         if tier2 is not None and tier2.up:
@@ -486,7 +734,7 @@ class AssistantSession:
             except (Tier2Busy, Tier2Error) as exc:
                 log.info("ASSISTANT aid=%s tier 2 → tier 1 (%s)", self.aid, exc)
         worker = self.services.worker
-        if worker is None:
+        if worker is None or not tier1:
             return "", ""
         loop = asyncio.get_running_loop()
         fut: asyncio.Future = loop.create_future()
@@ -516,23 +764,55 @@ class AssistantSession:
                 ln["audio"] = None
 
     # ── being addressed ───────────────────────────────────────────────────
-    def _consider(self, identity: str, name: str, text: str, line_id: int | None, done_at: float) -> None:
+    def _consider(self, identity: str, name: str, text: str, line_id: int | None, done_at: float,
+                  speech_end: float | None = None, stt_ms: int | None = None) -> None:
+        try:
+            self._consider_line(identity, name, text, line_id, done_at, speech_end, stt_ms)
+        finally:
+            spec = self._spec
+            if spec is not None and spec["identity"] == identity:
+                self._drop_spec(spec)  # this person's turn ended with other words than the guess
+
+    def _consider_line(self, identity, name, text, line_id, done_at, speech_end, stt_ms) -> None:
         now = self._clock()
+        timing = {"line_id": line_id, "at": done_at, "speech_end": speech_end, "stt_ms": stt_ms}
+        pend = self._pending
+        if pend is not None and pend["q"].identity == identity:
+            # C3: the rest of a half sentence.
+            self._pending = None
+            pend["handle"].cancel()
+            m = wake.match_wake_name(text, self.wake_name)
+            rest = wake.strip_wake_name(text, m) if m.matched else text
+            q = pend["q"]
+            q.text = f"{q.text.rstrip(' .…-–—')} {rest.strip()}".strip()
+            q.line_id, q.at, q.speech_end, q.stt_ms = line_id or q.line_id, done_at, speech_end, stt_ms
+            self._last_human = (identity, now)
+            self._submit(q, merged=pend["merged"] + 1)
+            return
         m = wake.match_wake_name(text, self.wake_name)
         if m.matched:
             q = wake.strip_wake_name(text, m)
             self._last_human = (identity, now)
             if self.speaker.busy:
                 self.interrupt(identity)  # asked again by name: the new question wins
-            if not q or len(wake.tokens(q)) == 0:
-                self._follow = {"identity": identity, "until": now + FOLLOW_UP_S}
-                self._spawn(self._say_short("Yes?"))
-                return
+            empty = not q or len(wake.tokens(q)) == 0
+            if empty or points_back(q):
+                # C2: "Chatbot?" after a question, or "there was a question
+                # for you": the question is what this person said before.
+                earlier = self._earlier_words(identity, line_id, now, need_question=empty)
+                if earlier:
+                    self._follow = None
+                    self._submit(Question(identity, name, earlier, "voice", **timing))
+                    return
+                if empty:
+                    self._follow = {"identity": identity, "until": now + FOLLOW_UP_S}
+                    self._spawn(self._say_short("Yes?"))
+                    return
             if " ".join(wake.tokens(q)) in NOT_A_QUESTION:
                 self._follow = None
                 return
             self._follow = None
-            self._questions.put_nowait(Question(identity, name, q, "voice", line_id=line_id, at=done_at))
+            self._submit(Question(identity, name, q, "voice", **timing))
             return
         f = self._follow
         last = self._last_human
@@ -549,7 +829,53 @@ class AssistantSession:
         self._follow = None
         if " ".join(wake.tokens(text)) in NOT_A_QUESTION:
             return
-        self._questions.put_nowait(Question(identity, name, text, "voice", line_id=line_id, at=done_at))
+        self._submit(Question(identity, name, text, "voice", **timing))
+
+    def _earlier_words(self, identity: str, line_id: int | None, now: float, need_question: bool = False) -> str:
+        """This person's last unanswered lines of the past POINTER_BACK_S (up to 3)."""
+        picked: list[str] = []
+        for ln in reversed(self._lines):
+            if now - ln["at"] > POINTER_BACK_S or ln["at"] <= self._answered_upto:
+                break
+            if ln["id"] == line_id or ln["identity"] != identity:
+                continue
+            picked.append(ln["text"])
+            if len(picked) == 3:
+                break
+        if not picked:
+            return ""
+        picked.reverse()
+        if need_question and not picked[-1].rstrip().endswith("?"):
+            return ""
+        return " ".join(picked)
+
+    def _submit(self, q: Question, merged: int = 0) -> None:
+        """Ask it — or, when it stops mid-sentence, wait a moment for the rest."""
+        if q.source == "voice" and merged < 2 and ends_open(q.text):
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                self._pending = {"q": q, "merged": merged, "handle": loop.call_later(MERGE_WAIT_S, self._flush_pending)}
+                return
+        self._dispatch(q)
+
+    def _flush_pending(self) -> None:
+        pend, self._pending = self._pending, None
+        if pend is not None and not self.closed:
+            self._dispatch(pend["q"])
+
+    def _dispatch(self, q: Question) -> None:
+        spec = self._spec
+        if spec is not None:
+            if spec["identity"] == q.identity and same_words(spec["text"], q.text) and not spec["cancelled"]:
+                self._spec = None
+                q.spec = spec  # _answer confirms it and speaks what it already has
+            else:
+                self._drop_spec(spec)
+        self._answered_upto = self._clock()
+        self._questions.put_nowait(q)
 
     def typed_question(self, payload: dict) -> None:
         self._questions.put_nowait(Question(
@@ -581,19 +907,25 @@ class AssistantSession:
             await self.speaker.wait_idle(timeout=60.0)
         gen = self.speaker.new_generation()
         chunker = SentenceChunker()
-        cur = {"message_id": None, "question": q, "first_audio": None, "interrupted": False, "gen": gen}
+        cur = {"message_id": None, "question": q, "first_audio": None, "interrupted": False, "gen": gen,
+               "said": False, "ack": False, "tool": False, "spec": q.spec is not None,
+               "t_ask": q.spec["t0"] if q.spec is not None else self._clock(), "t_text": None}
         self._current = cur
         self.answers += 1
-        body = {"identity": q.identity, "name": q.name, "text": q.text, "source": q.source,
-                "message_id": q.message_id, "line_id": q.line_id}
+        ack = self._spawn(self._ack_later(cur)) if q.source == "voice" and self._phrases.get("ack") else None
         try:
-            async for ev in self.api.ask(body):
+            async for ev in self._answer_events(q, cur):
                 t = ev.get("type")
                 if t == "start":
                     cur["message_id"] = ev.get("message_id")
                 elif t == "text" and not cur["interrupted"] and gen == self.speaker.gen:
+                    if cur["t_text"] is None:
+                        cur["t_text"] = self._clock()
                     for piece in chunker.push(" " + ev.get("text", "")):
+                        cur["said"] = True
                         self.speaker.say(gen, piece, cur["message_id"])
+                elif t == "progress" and ev.get("label"):
+                    self._filler(cur, "tool")
                 elif t == "done":
                     break
                 if cur["interrupted"] or gen != self.speaker.gen:
@@ -601,11 +933,14 @@ class AssistantSession:
             if not cur["interrupted"] and gen == self.speaker.gen:
                 rest = chunker.flush()
                 if rest:
+                    cur["said"] = True
                     self.speaker.say(gen, rest, cur["message_id"])
                 await self.speaker.wait_idle(timeout=600.0)
                 if not cur["interrupted"] and cur["message_id"]:
                     await self._speech_state(cur, "done" if cur["first_audio"] else "unavailable")
         finally:
+            if ack is not None:
+                ack.cancel()
             if self._current is cur:
                 self._current = None
             if not cur["interrupted"]:
@@ -613,16 +948,107 @@ class AssistantSession:
                 self._follow = {"identity": q.identity, "until": self._clock() + FOLLOW_UP_S}
                 self._last_human = None
 
+    async def _answer_events(self, q: Question, cur: dict):
+        """The answer's events: the speculative run's, once confirmed, or a new ask."""
+        spec = q.spec
+        if spec is not None:
+            confirmed = False
+            while True:
+                try:
+                    ev = await asyncio.wait_for(spec["events"].get(), None if confirmed else SPEC_START_WAIT_S)
+                except asyncio.TimeoutError:
+                    break
+                t = ev.get("type")
+                if t == "_end":
+                    break
+                if t == "start":
+                    mid = await self._confirm_spec(spec, q)
+                    if mid is None:
+                        break
+                    confirmed = True
+                    self.speculative_used += 1
+                    yield {"type": "start", "message_id": mid}
+                    continue
+                if not confirmed:
+                    break
+                yield ev
+                if t == "done":
+                    break
+            if confirmed:
+                return
+            self._drop_spec(spec)
+            cur["spec"], cur["t_ask"] = False, self._clock()
+        body = {"identity": q.identity, "name": q.name, "text": q.text, "source": q.source,
+                "message_id": q.message_id, "line_id": q.line_id}
+        async for ev in self.api.ask(body):
+            yield ev
+
+    async def _confirm_spec(self, spec: dict, q: Question) -> int | None:
+        sid = spec.get("spec_id")
+        if not sid or spec["cancelled"]:
+            return None
+        res = await self.api.call("POST", f"/answers/spec/{sid}/confirm",
+                                  {"identity": q.identity, "name": q.name, "text": q.text, "line_id": q.line_id})
+        mid = (res or {}).get("message_id")
+        return mid if isinstance(mid, int) else None
+
+    # ── fillers (phase 3) ─────────────────────────────────────────────────
+    async def _prepare_fillers(self) -> None:
+        """Synthesise the fillers once, so they play the moment they are needed."""
+        for kind, texts in self._phrases.items():
+            for text in texts:
+                try:
+                    pcm, sr = await self._synth(text)
+                    self._fillers.setdefault(kind, []).append((pcm, sr, text))
+                except Exception as exc:  # noqa: BLE001 — no filler, no harm
+                    log.info("ASSISTANT aid=%s filler %r not synthesised: %s", self.aid, text, exc)
+
+    async def _ack_later(self, cur: dict) -> None:
+        q = cur["question"]
+        base = q.speech_end if q.speech_end is not None else q.at
+        delay = base + ACK_AFTER_S - self._clock()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        self._filler(cur, "ack")
+
+    def _filler(self, cur: dict, kind: str) -> None:
+        """At most once per answer each, only before the answer speaks, and
+        only for spoken questions (a typed one shows its progress in the chat)."""
+        if (cur.get(kind) or cur["said"] or cur["interrupted"] or self._current is not cur
+                or cur["question"].source != "voice"
+                or cur["gen"] != self.speaker.gen or (kind == "ack" and cur.get("tool"))):
+            return
+        options = self._fillers.get(kind)
+        if not options or not hasattr(self.speaker, "say_pcm"):
+            return
+        f = options[self._filler_turn.get(kind, 0) % len(options)]
+        if self.speaker.say_pcm(cur["gen"], f[0], f[1], f[2]):
+            cur[kind] = True
+            self._filler_turn[kind] = self._filler_turn.get(kind, 0) + 1
+
     def _on_first_audio(self, clip, now: float) -> None:
         cur = self._current
-        if cur is None or cur["first_audio"] is not None or clip.gen != cur["gen"]:
+        if cur is None or cur["first_audio"] is not None or clip.gen != cur["gen"] or getattr(clip, "filler", False):
             return
         cur["first_audio"] = now
         q = cur["question"]
         ms = int((now - q.at) * 1000)
         self.question_to_speech_ms.append(ms)
         del self.question_to_speech_ms[:-200]
-        self._spawn(self._speech_state(cur, "speaking", first_audio_ms=self.speaker.first_audio_ms[-1] if self.speaker.first_audio_ms else None, question_to_speech_ms=ms))
+        measures = {
+            "first_audio_ms": self.speaker.first_audio_ms[-1] if self.speaker.first_audio_ms else None,
+            "question_to_speech_ms": ms,
+            "stt_ms": q.stt_ms,
+            "ask_to_text_ms": int((cur["t_text"] - cur["t_ask"]) * 1000) if cur.get("t_text") is not None else None,
+            "ack": bool(cur.get("ack")),
+            "spec": bool(cur.get("spec")),
+        }
+        if q.speech_end is not None:
+            measures["speech_end_to_speech_ms"] = int((now - q.speech_end) * 1000)
+            self.speech_end_to_speech_ms.append(measures["speech_end_to_speech_ms"])
+            del self.speech_end_to_speech_ms[:-200]
+        log.info("ASSISTANT aid=%s first audio %s", self.aid, " ".join(f"{k}={v}" for k, v in measures.items()))
+        self._spawn(self._speech_state(cur, "speaking", **measures))
 
     async def _speech_state(self, cur: dict, state: str, **measures) -> None:
         mid = cur.get("message_id")

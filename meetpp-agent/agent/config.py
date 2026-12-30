@@ -55,5 +55,12 @@ WHISPER_MODEL_DIR = os.environ.get("WHISPER_MODEL_DIR", _default_whisper_dir) or
 # The AI assistant (docs/AI_ASSISTANT.md): the language it transcribes
 # (Whisper code, as voice mode; its own voice is English, Q-4).
 ASSISTANT_LANGUAGE = os.environ.get("ASSISTANT_STT_LANGUAGE", "en").strip().lower() or "en"
+# Response time (docs/AI_ASSISTANT_LATENCY.md): a speculative answer at a
+# pause in a question, and the phrases it says while the answer is not ready
+# ("|" between phrases that take turns; empty: say nothing). Speculation
+# needs Smart Turn (ASSISTANT_SMART_TURN).
+ASSISTANT_SPECULATE = os.environ.get("ASSISTANT_SPECULATE", "1").strip().lower() not in ("0", "false", "no", "off")
+ASSISTANT_ACK_PHRASE = os.environ.get("ASSISTANT_ACK_PHRASE", "One moment.|Let me see.").strip()
+ASSISTANT_TOOL_PHRASE = os.environ.get("ASSISTANT_TOOL_PHRASE", "Let me look that up.").strip()
 
 SILERO_VAD_MODEL = os.environ.get("SILERO_VAD_MODEL", str(PACKAGE_ROOT / "models" / "silero_vad.onnx"))

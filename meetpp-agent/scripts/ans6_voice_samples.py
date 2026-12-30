@@ -65,13 +65,21 @@ def chunks(text: str) -> list:
         nonlocal buf, emitted
         b = buf
         minimum = FIRST_MIN if emitted == 0 else MIN
-        cut = None
+        cut = sentence = None
         for mt in _BOUNDARY.finditer(b):
-            end = mt.end()
-            if len(b[:end].strip()) >= minimum:
-                if end <= MAX:
-                    cut = end
+            if len(b[: mt.end()].strip()) >= minimum:
+                sentence = mt.end()
                 break
+        if emitted == 0:
+            for mt in _CLAUSE.finditer(b):
+                end = mt.end()
+                if (sentence is not None and end >= sentence) or end > MAX:
+                    break
+                if len(b[:end].strip()) >= FIRST_MIN:
+                    cut = end
+                    break
+        if cut is None and sentence is not None and sentence <= MAX:
+            cut = sentence
         if cut is None and len(b) >= SOFT_CLAUSE_MIN:
             cuts = [mt.end() for mt in _CLAUSE.finditer(b) if SOFT_CLAUSE_MIN // 2 <= mt.end() <= MAX]
             if cuts:

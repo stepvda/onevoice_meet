@@ -113,6 +113,16 @@ def test_ans6_script_cuts_exactly_like_the_agent():
         assert mod.chunks(text) == agent + ([rest] if rest else []), text
 
 
+def test_chunker_starts_at_the_first_clause_when_it_comes_first():
+    c = SentenceChunker()
+    out = []
+    for piece in ["Well, the budget ", "for 2027, which the board ", "approved in March, is forty-two thousand euros. ", "Next."]:
+        out += c.push(piece)
+    assert out[0] == "Well, the budget for 2027,"
+    # a sentence that ends first still wins
+    assert SentenceChunker().push("The budget is approved. Then, later on, more.")[0] == "The budget is approved."
+
+
 def test_chunker_cuts_a_very_long_sentence_at_a_clause():
     c = SentenceChunker()
     c.emitted = 1
@@ -346,3 +356,237 @@ def test_correction_needs_the_audio_to_agree():
     assert not supports(wake.normalize("we sent it to Steven yesterday"), ch)
     assert not supports(wake.normalize("we sent it to Stephane Steven yesterday"), ch)
     assert not supports("anything", [])
+
+
+# ─── response time (docs/AI_ASSISTANT_LATENCY.md) ─────────────────────────
+
+from agent.assistant import session as sessmod  # noqa: E402
+from agent.assistant.session import ends_open, points_back  # noqa: E402
+from agent.vad import Pause  # noqa: E402
+
+
+def test_half_sentences_and_pointers_back_are_recognised():
+    assert ends_open("go and find the flaws in the") and ends_open("what about the budget and…")
+    assert not ends_open("what is the budget?") and not ends_open("can you look into that")
+    assert points_back("there was a question for you") and points_back("Can you answer that?")
+    assert points_back("did you hear my question")
+    assert not points_back("what is the question of the day about the budget for next year")
+    assert not points_back("what is the budget?")
+
+
+async def test_a_half_sentence_waits_for_the_rest(monkeypatch):
+    s = _session()
+    s._consider("user-1", "Ann", "Chatbot, go and find the flaws in the", 1, 0.0)
+    assert s._questions.empty() and s._pending is not None
+    s._consider("user-1", "Ann", "report from March.", 2, 0.0)
+    q = s._questions.get_nowait()
+    assert q.text == "go and find the flaws in the report from March." and q.line_id == 2
+    # nobody goes on: asked as it is after MERGE_WAIT_S
+    monkeypatch.setattr(sessmod, "MERGE_WAIT_S", 0.01)
+    s._consider("user-1", "Ann", "Chatbot, tell me about the", 3, 0.0)
+    await asyncio.sleep(0.05)
+    assert s._questions.get_nowait().text == "tell me about the"
+
+
+def test_pointer_back_and_bare_name_take_the_earlier_question():
+    s = _session()
+    now = s._clock()
+    s._lines.append({"id": 10, "identity": "user-1", "text": "What did the board decide about the budget?", "at": now - 20, "audio": None})
+    s._lines.append({"id": 11, "identity": "user-2", "text": "I don't know.", "at": now - 10, "audio": None})
+    s._lines.append({"id": 12, "identity": "user-1", "text": "Chatbot, there was a question for you.", "at": now, "audio": None})
+    s._consider("user-1", "Ann", "Chatbot, there was a question for you.", 12, 0.0)
+    assert s._questions.get_nowait().text == "What did the board decide about the budget?"
+
+
+async def test_bare_name_after_a_question_answers_it():
+    s = _session()
+    now = s._clock()
+    s._lines.append({"id": 20, "identity": "user-1", "text": "Who sends the minutes?", "at": now - 5, "audio": None})
+    s._lines.append({"id": 21, "identity": "user-1", "text": "Chatbot?", "at": now, "audio": None})
+    s._consider("user-1", "Ann", "Chatbot?", 21, 0.0)
+    assert s._questions.get_nowait().text == "Who sends the minutes?"
+
+
+class SpecApi(FakeApi):
+    """/ask with speculative=True answers with a spec id; confirm and cancel are recorded."""
+
+    def __init__(self, confirm_ok=True):
+        super().__init__(["Yes, ", "the budget is approved."])
+        self.confirm_ok = confirm_ok
+
+    async def call(self, method, path, body=None, timeout=10.0):
+        self.calls.append((method, path, body))
+        if path.endswith("/confirm"):
+            return {"message_id": 777, "status": "done"} if self.confirm_ok else None
+        return {}
+
+    async def ask(self, body):
+        self.calls.append(("ASK", "/ask", body))
+        spec = body.get("speculative")
+        yield {"type": "start", "message_id": None if spec else 555, "spec_id": "s1" if spec else None}
+        for t in self.answer:
+            await asyncio.sleep(0)
+            yield {"type": "text", "text": t}
+        yield {"type": "done", "message_id": None if spec else 555, "status": "done"}
+
+
+class PauseCons:
+    def __init__(self, identity="user-1", sid="TR1"):
+        self.identity, self.name, self.track_sid = identity, "Ann", sid
+        self.segmenter = PauseSeg()
+
+
+class PauseSeg:
+    def __init__(self):
+        self.pause_start = 4800
+        self.ends: list = []
+
+    def set_end_silence(self, ms, silence_start):
+        self.ends.append((ms, silence_start))
+
+
+def _pause(silence=4800):
+    return Pause(audio=np.zeros(8000, np.float32), start_sample=0, silence_start=silence, speech_ms=300)
+
+
+async def test_speculative_answer_is_confirmed_and_spoken_without_a_second_ask():
+    api, sp = SpecApi(), FakeSpeaker()
+    s = _session(api, sp)
+    c = PauseCons()
+    s._maybe_speculate(c, _pause(), "Chatbot, is the budget approved?")
+    assert s._spec is not None
+    for _ in range(10):
+        await asyncio.sleep(0)
+    s._consider("user-1", "Ann", "Chatbot, is the budget approved?", 31, 0.0)
+    q = s._questions.get_nowait()
+    assert q.spec is not None and s._spec is None
+    await s._answer(q)
+    asks = [c for c in api.calls if c[0] == "ASK"]
+    assert len(asks) == 1 and asks[0][2]["speculative"] is True
+    assert ("POST", "/answers/spec/s1/confirm", {"identity": "user-1", "name": "Ann", "text": "is the budget approved?", "line_id": 31}) in api.calls
+    assert " ".join(" ".join(t for _g, t in sp.said).split()) == "Yes, the budget is approved."
+    assert s.speculative_used == 1
+    assert ("POST", "/answers/777/speech", {"state": "unavailable"}) in api.calls
+
+
+async def test_speculative_answer_for_other_words_is_cancelled_and_asked_again():
+    api, sp = SpecApi(), FakeSpeaker()
+    s = _session(api, sp)
+    s._maybe_speculate(PauseCons(), _pause(), "Chatbot, go and find the flaws")
+    for _ in range(10):
+        await asyncio.sleep(0)
+    s._consider("user-1", "Ann", "Chatbot, go and find the flaws in that report.", 32, 0.0)
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert ("POST", "/answers/spec/s1/cancel", {}) in api.calls
+    q = s._questions.get_nowait()
+    assert q.spec is None and q.text == "go and find the flaws in that report."
+    # a refused confirm (expired) falls back to a normal ask too
+    api2 = SpecApi(confirm_ok=False)
+    s2 = _session(api2, FakeSpeaker())
+    s2._maybe_speculate(PauseCons(), _pause(), "Chatbot, is the budget approved?")
+    for _ in range(10):
+        await asyncio.sleep(0)
+    s2._consider("user-1", "Ann", "Chatbot, is the budget approved?", 33, 0.0)
+    await s2._answer(s2._questions.get_nowait())
+    assert [c[2].get("speculative") for c in api2.calls if c[0] == "ASK"] == [True, None]
+
+
+def test_no_speculation_for_talk_not_meant_for_it():
+    s = _session(SpecApi())
+    s._maybe_speculate(PauseCons(), _pause(), "we should look at the budget")
+    assert s._spec is None
+
+
+class FakeTurn:
+    def __init__(self, p):
+        self.p, self.ms = p, []
+
+    def probability(self, audio):
+        return self.p
+
+
+async def test_smart_turn_shortens_or_lengthens_the_end_silence():
+    for p, expect in ((0.9, sessmod.SHORT_END_MS), (0.1, sessmod.LONG_END_MS)):
+        s = _session()
+        s.services.turn = FakeTurn(p)
+        c = PauseCons()
+        await s._pause_turn(c, _pause())
+        assert c.segmenter.ends == [(expect, 4800)]
+    # unsure: the default stays
+    s = _session()
+    s.services.turn = FakeTurn(0.5)
+    c = PauseCons()
+    await s._pause_turn(c, _pause())
+    assert c.segmenter.ends == []
+    # speech resumed before the model answered: nothing is changed
+    s = _session()
+    s.services.turn = FakeTurn(0.9)
+    c = PauseCons()
+    c.segmenter.pause_start = None
+    await s._pause_turn(c, _pause())
+    assert c.segmenter.ends == []
+
+
+class SlowApi(FakeApi):
+    def __init__(self, events):
+        super().__init__()
+        self.events = events
+
+    async def ask(self, body):
+        self.calls.append(("ASK", "/ask", body))
+        yield {"type": "start", "message_id": 555}
+        for delay, ev in self.events:
+            await asyncio.sleep(delay)
+            yield ev
+        yield {"type": "done", "message_id": 555, "status": "done"}
+
+
+class PcmSpeaker(FakeSpeaker):
+    def say_pcm(self, gen, pcm, sr, text):
+        if gen != self.gen:
+            return False
+        self.said.append((gen, text))
+        return True
+
+
+async def test_fillers_play_once_and_only_before_the_answer(monkeypatch):
+    monkeypatch.setattr(sessmod, "ACK_AFTER_S", 0.01)
+    api = SlowApi([(0.05, {"type": "progress", "label": "Searching the Knowledge Base…"}),
+                   (0.0, {"type": "progress", "label": "Searching the web…"}),
+                   (0.0, {"type": "text", "text": "The budget is approved."}),
+                   (0.0, {"type": "progress", "label": "Reading…"})])
+    sp = PcmSpeaker()
+    s = _session(api, sp)
+    s._fillers = {"ack": [(np.zeros(10, np.int16), 24000, "One moment."), (np.zeros(10, np.int16), 24000, "Let me see.")],
+                  "tool": [(np.zeros(10, np.int16), 24000, "Let me look that up.")]}
+    await s._answer(Question("user-1", "Ann", "what is the budget?", "voice", at=s._clock()))
+    assert [t for _g, t in sp.said] == ["One moment.", "Let me look that up.", "The budget is approved."]
+    # the next answer takes the next phrase
+    sp.said.clear()
+    api.events = [(0.05, {"type": "text", "text": "Yes."})]
+    await s._answer(Question("user-1", "Ann", "and next year?", "voice", at=s._clock()))
+    assert [t for _g, t in sp.said] == ["Let me see.", "Yes."]
+    # a typed question gets no spoken filler
+    sp2 = PcmSpeaker()
+    s2 = _session(SlowApi([(0.05, {"type": "text", "text": "Done."})]), sp2)
+    s2._fillers = dict(s._fillers)
+    await s2._answer(Question("user-1", "Ann", "what is the budget?", "chat", at=s2._clock()))
+    assert [t for _g, t in sp2.said] == ["Done."]
+
+
+def test_corrections_give_way_to_questions_and_wait_30_s():
+    s = _session()
+    t = [1000.0]
+    s._clock = lambda: t[0]
+    assert s._may_correct()
+    t[0] += 10
+    assert not s._may_correct()  # at most every 30 s
+    t[0] += 30
+    s._current = {"question": None}
+    assert not s._may_correct()  # an answer is running
+    s._current = None
+    s._questions.put_nowait(Question("user-1", "Ann", "x", "voice"))
+    assert not s._may_correct()  # a question waits
+    s._questions.get_nowait()
+    assert s._may_correct()

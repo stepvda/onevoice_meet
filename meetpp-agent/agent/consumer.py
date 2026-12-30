@@ -16,7 +16,7 @@ from typing import AsyncIterator, Callable
 
 import numpy as np
 
-from .vad import SAMPLE_RATE, Utterance, UtteranceSegmenter
+from .vad import SAMPLE_RATE, Pause, Utterance, UtteranceSegmenter
 
 log = logging.getLogger("meetpp.agent")
 
@@ -90,6 +90,8 @@ class TrackConsumer:
         wall: Callable[[], float] = time.time,
         backoff: tuple[float, ...] = BACKOFF_S,
         offload: Callable | None = None,
+        pause_ms: int = 0,
+        on_pause: Callable[["TrackConsumer", Pause, float], None] | None = None,
     ) -> None:
         self.track_sid = track_sid
         self.identity = identity
@@ -105,6 +107,10 @@ class TrackConsumer:
         self.backoff = backoff
         # VAD inference runs off the event loop.
         self._offload = offload or asyncio.to_thread
+        # The assistant's end-of-turn hook (vad.py "pause"): called on the event
+        # loop with the wall-clock time the silence began.
+        self._pause_ms = pause_ms
+        self._on_pause = on_pause
         self.alive = False
         self.restarts = 0
         self.started_at = clock()
@@ -208,8 +214,15 @@ class TrackConsumer:
                     pass
 
     async def _consume_once(self) -> None:
-        seg = UtteranceSegmenter(self._vad_factory())
         sclock = SampleClock()
+        hook = None
+        if self._on_pause is not None and self._pause_ms:
+            loop = asyncio.get_running_loop()
+
+            def hook(pause: Pause) -> None:
+                # Runs inside seg.process, possibly in the VAD thread.
+                loop.call_soon_threadsafe(self._pause, pause, sclock.wall(pause.silence_start))
+        seg = UtteranceSegmenter(self._vad_factory(), pause_ms=self._pause_ms if hook else 0, on_pause=hook)
         prev, self.segmenter = self.segmenter, seg
         if prev is not None:
             # Leftover from a crashed run: keep the speech we already have.
@@ -260,6 +273,14 @@ class TrackConsumer:
                     await aclose()
                 except Exception:  # noqa: BLE001
                     pass
+
+    def _pause(self, pause: Pause, silence_wall: float) -> None:
+        if self._on_pause is None or self._stopping:
+            return
+        try:
+            self._on_pause(self, pause, silence_wall)
+        except Exception:  # noqa: BLE001
+            log.exception("on_pause callback failed")
 
     def _emit(self, utt: Utterance | None) -> None:
         if utt is None or not len(utt.audio):

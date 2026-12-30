@@ -20,6 +20,14 @@ Segmentation (per speaker stream):
   max     15 s; cut at the lowest-energy 30 ms window in the 3 s before the
           15 s mark and continue the utterance from there (repeatedly, so no
           utterance is ever longer than 15 s)
+
+Optional, for the AI assistant (both off by default, so Meet++ is unchanged):
+  pause   ``on_pause`` is called once per silence run that reaches
+          ``pause_ms``, with the utterance's audio up to the silence (+ post
+          roll): the assistant decides the end of a turn from it (Smart Turn)
+  end     ``set_end_silence(ms)`` replaces the 800 ms for the open utterance
+          only: shorter to close a finished turn early, longer to wait for
+          the rest of a sentence; 0 closes it at the next frame
 """
 from __future__ import annotations
 
@@ -229,12 +237,23 @@ def load_vad(path: str | Path) -> VADProvider:
 
 
 @dataclass
+class Pause:
+    """The open utterance at a pause (``on_pause``)."""
+
+    audio: np.ndarray  # utterance audio up to the silence start + post roll
+    start_sample: int  # absolute stream index of audio[0] (the utterance's start)
+    silence_start: int  # absolute stream index where the silence began
+    speech_ms: int
+
+
+@dataclass
 class Utterance:
     audio: np.ndarray  # float32 mono 16 kHz
     start_sample: int  # absolute stream index of audio[0]
     end_sample: int  # absolute stream index one past the last sample
     speech_ms: int
     cut: bool = False  # ended by the max-length cut
+    silence_start: int | None = None  # where the closing silence began (None: cut or flushed in speech)
 
     @property
     def duration_s(self) -> float:
@@ -259,6 +278,8 @@ class UtteranceSegmenter:
         post_roll_ms: int = POST_ROLL_MS,
         max_utterance_s: float = MAX_UTTERANCE_S,
         cut_search_s: float = CUT_SEARCH_S,
+        pause_ms: int = 0,
+        on_pause=None,
     ) -> None:
         self.vad = vad
         self.start_prob = start_prob
@@ -272,6 +293,8 @@ class UtteranceSegmenter:
         self.idle_max = self.pre + self.run_max  # idle buffer: pre-roll of the oldest live run
         self.max_samples = int(max_utterance_s * SAMPLE_RATE)
         self.cut_search = int(cut_search_s * SAMPLE_RATE)
+        self.pause_samples = _ms(pause_ms) if pause_ms else 0
+        self.on_pause = on_pause
         self.short_discarded = 0
         self.last_prob = 0.0
         self._pending = np.zeros(0, dtype=np.float32)
@@ -291,6 +314,24 @@ class UtteranceSegmenter:
     @property
     def samples_seen(self) -> int:
         return self._total
+
+    @property
+    def pause_start(self) -> int | None:
+        """Where the open utterance's current silence began (None: speaking or idle)."""
+        return self._silence_start if self._in_speech else None
+
+    @property
+    def utterance_start(self) -> int | None:
+        """Absolute index where the open utterance's audio starts (None when idle)."""
+        return self._buf_start if self._in_speech else None
+
+    def set_end_silence(self, ms: int | None, silence_start: int) -> None:
+        """Silence that closes the open utterance at the pause that began at
+        ``silence_start`` (``Pause.silence_start``); None: the default again.
+        It lapses when speech resumes, so a decision made for one pause never
+        closes a later one. Called from the event loop while ``process`` may
+        run in a worker thread: a single attribute store, read once per frame."""
+        self._end_override = None if ms is None else (int(silence_start), max(0, _ms(ms)))
 
     def process(self, pcm: np.ndarray) -> list[Utterance]:
         out: list[Utterance] = []
@@ -328,6 +369,8 @@ class UtteranceSegmenter:
         self._run_speech = 0
         self._onset = 0
         self._silence_start: int | None = None
+        self._paused_at: int | None = None  # silence start the pause hook already reported
+        self._end_override: tuple[int, int] | None = None  # (silence start, samples)
 
     def _push_frame(self, frame: np.ndarray) -> list[Utterance]:
         frame_start = self._total
@@ -362,13 +405,31 @@ class UtteranceSegmenter:
             self._silence_start = None
         elif p < self.end_prob and self._silence_start is None:
             self._silence_start = frame_start
-        if self._silence_start is not None and self._total - self._silence_start >= self.end_samples:
-            u = self._finish(self._silence_start + self.post)
-            return [] if u is None else [u]
+        if self._silence_start is not None:
+            silent = self._total - self._silence_start
+            if (self.on_pause is not None and self.pause_samples and silent >= self.pause_samples
+                    and self._paused_at != self._silence_start):
+                self._paused_at = self._silence_start
+                self._report_pause()
+            o = self._end_override
+            end = o[1] if o is not None and o[0] == self._silence_start else self.end_samples
+            if silent >= end:
+                u = self._finish(self._silence_start + self.post)
+                return [] if u is None else [u]
         out = []
         while len(self._buf) >= self.max_samples:
             out.append(self._cut())
         return out
+
+    def _report_pause(self) -> None:
+        end = min(self._silence_start + self.post, self._buf_start + len(self._buf))
+        audio = self._buf.view()[: max(0, end - self._buf_start)].copy()
+        speech = int((self._silence_start - self._onset) * 1000 / SAMPLE_RATE)
+        try:
+            self.on_pause(Pause(audio=audio, start_sample=self._buf_start, silence_start=self._silence_start,
+                                speech_ms=max(0, speech)))
+        except Exception:  # noqa: BLE001 — a hook never breaks segmentation
+            log.exception("on_pause hook failed")
 
     def _open(self, onset: int) -> None:
         start = max(self._buf_start, onset - self.pre, self._total - self.idle_max)
@@ -385,7 +446,8 @@ class UtteranceSegmenter:
         n = end - self._buf_start
         data = self._buf.view()
         audio = data[:n].copy()
-        speech_end = self._silence_start if self._silence_start is not None else end
+        silence_start = self._silence_start
+        speech_end = silence_start if silence_start is not None else end
         speech = speech_end - self._onset
         start = self._buf_start
         # The rest (trailing silence) seeds the idle buffer for the next pre-roll.
@@ -393,7 +455,8 @@ class UtteranceSegmenter:
         if speech < self.min_speech:
             self.short_discarded += 1
             return None
-        return Utterance(audio=audio, start_sample=start, end_sample=end, speech_ms=int(speech * 1000 / SAMPLE_RATE))
+        return Utterance(audio=audio, start_sample=start, end_sample=end, speech_ms=int(speech * 1000 / SAMPLE_RATE),
+                         silence_start=silence_start)
 
     def _cut(self) -> Utterance:
         data = self._buf.view()

@@ -86,6 +86,40 @@ def test_end_needs_800ms_of_silence():
     assert utts[0].end_sample <= utts[1].start_sample  # never overlapping
 
 
+def test_pause_hook_reports_each_silence_once_with_the_audio_so_far():
+    pauses = []
+    seg = UtteranceSegmenter(EnergyGateVAD(), pause_ms=300, on_pause=pauses.append)
+    # speech, a 640 ms pause (no close at 800 ms), speech, then the end
+    a = np.concatenate([silence(20 * F), tone(30 * F), silence(20 * F), tone(30 * F), silence(40 * F)])
+    utts = feed(seg, a)
+    assert len(utts) == 1 and len(pauses) == 2
+    first, last = pauses
+    assert first.silence_start == 50 * F and first.start_sample == 20 * F - 4800
+    assert len(first.audio) == first.silence_start + 2400 - first.start_sample  # + post-roll
+    # the final pause's audio is the utterance's audio exactly (reused for its text)
+    u = utts[0]
+    assert last.silence_start == u.silence_start == 100 * F
+    assert last.start_sample == u.start_sample and np.array_equal(last.audio, u.audio)
+
+
+def test_end_silence_override_closes_early_waits_longer_and_lapses():
+    def run(ms):
+        seg = UtteranceSegmenter(EnergyGateVAD(), pause_ms=300, on_pause=lambda p: seg.set_end_silence(ms, p.silence_start))
+        return seg, feed(seg, np.concatenate([silence(20 * F), tone(30 * F), silence(20 * F), tone(30 * F), silence(80 * F)]))
+
+    # 500 ms: the 640 ms pause now ends the utterance
+    _, utts = run(500)
+    assert len(utts) == 2 and utts[0].silence_start == 50 * F
+    # 2 s: the final 2.56 s of silence still closes it, once
+    _, utts = run(2000)
+    assert len(utts) == 1
+    # an override for one pause does not carry over to the next silence
+    seg = UtteranceSegmenter(EnergyGateVAD(), pause_ms=300, on_pause=lambda p: None)
+    seg.set_end_silence(0, 12345)
+    utts = feed(seg, np.concatenate([silence(20 * F), tone(30 * F), silence(20 * F), tone(30 * F), silence(40 * F)]))
+    assert len(utts) == 1
+
+
 def test_end_threshold_hysteresis():
     # probabilities between 0.35 and 0.5 neither start the silence timer...
     probs = [0.0] * 5 + [0.9] * 10 + [0.4] * 60 + [0.9] * 5 + [0.1] * 30

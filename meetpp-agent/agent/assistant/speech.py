@@ -1,15 +1,18 @@
 """The assistant's voice in the meeting (ANS-2..7, LIS-5).
 
 * `SentenceChunker` groups the answer's text into what is synthesised in
-  one go: the first piece early (it starts the voice), the rest in whole
-  sentences, long sentences cut at a clause (same limits as TI One Voice's
-  voice mode, services/voice ServerClauseChunker).
+  one go: the first piece early (it starts the voice: at the first sentence
+  end or clause of FIRST_MIN characters, whichever comes first), the rest in
+  whole sentences, long sentences cut at a clause (same limits as TI One
+  Voice's voice mode, services/voice ServerClauseChunker).
 * `Speaker` publishes one microphone track and plays clips through a small
   `rtc.AudioSource` queue. Synthesis of the next sentence runs while the
   current one plays (meetpp-speech synthesises one clip at a time, whole).
   `interrupt()` drops what is queued in the source at once (clear_queue),
   cancels the synthesis in flight and forgets the rest: everyone hears it
   stop together (LIS-5), and nothing queued is played afterwards.
+* Fillers: a pre-synthesised clip ("One moment.") is queued with its audio
+  (`say_pcm`), so it plays at once; it does not count in the measurements.
 * Measurements (ANS-3): time from a sentence's text to its first audio
   frame, and from the question to the first audio of the answer.
 """
@@ -61,12 +64,23 @@ class SentenceChunker:
         # The EARLIEST sentence end past the minimum, inside the buffer or at
         # its end: when several sentences arrive at once, the first one is
         # spoken first and soonest (ANS-3), never all of them as one piece.
+        sentence = None
         for mt in _BOUNDARY.finditer(b):
-            end = mt.end()
-            if len(b[:end].strip()) >= minimum:
-                if end <= MAX:
+            if len(b[: mt.end()].strip()) >= minimum:
+                sentence = mt.end()
+                break
+        if self.emitted == 0:
+            # The voice starts at the first clause when it ends before the
+            # first sentence does.
+            for mt in _CLAUSE.finditer(b):
+                end = mt.end()
+                if (sentence is not None and end >= sentence) or end > MAX:
+                    break
+                if len(b[:end].strip()) >= FIRST_MIN:
                     return self._cut(end)
-                break  # a sentence longer than MAX: cut it at a clause below
+        if sentence is not None and sentence <= MAX:
+            return self._cut(sentence)
+        # (a sentence longer than MAX: cut it at a clause below)
         if len(b) >= SOFT_CLAUSE_MIN:
             cuts = [mt.end() for mt in _CLAUSE.finditer(b) if SOFT_CLAUSE_MIN // 2 <= mt.end() <= MAX]
             if cuts:
@@ -121,6 +135,10 @@ class Clip:
     answer_id: int | None
     text: str
     created: float = field(default_factory=time.monotonic)
+    # Pre-synthesised audio (a filler): played as is, not measured.
+    pcm: np.ndarray | None = None
+    sr: int = 0
+    filler: bool = False
 
 
 class Speaker:
@@ -195,6 +213,13 @@ class Speaker:
         if gen == self.gen and text.strip():
             self._texts.put_nowait(Clip(gen, answer_id, text.strip()))
 
+    def say_pcm(self, gen: int, pcm: np.ndarray, sr: int, text: str) -> bool:
+        """Queue a pre-synthesised filler clip; False when `gen` is stale."""
+        if gen != self.gen or pcm is None or not len(pcm):
+            return False
+        self._texts.put_nowait(Clip(gen, None, text, pcm=pcm, sr=sr, filler=True))
+        return True
+
     @property
     def busy(self) -> bool:
         """Speaking now or about to (text waiting, audio queued)."""
@@ -225,6 +250,9 @@ class Speaker:
         while True:
             clip = await self._texts.get()
             if clip is None or clip.gen != self.gen:
+                continue
+            if clip.pcm is not None:
+                await self._audio.put((clip, resample_int16(clip.pcm, clip.sr, self.sample_rate)))
                 continue
             t0 = self._clock()
             self._synth_task = asyncio.create_task(self.synth(clip.text))
@@ -267,10 +295,12 @@ class Speaker:
                     await self.source.capture_frame(frame)
                     if first:
                         first = False
-                        ms = int((self._clock() - clip.created) * 1000)
-                        self.first_audio_ms.append(ms)
                         self.spoken.append((time.time(), clip.text))
                         del self.spoken[:-12]
+                        if clip.filler:
+                            continue
+                        ms = int((self._clock() - clip.created) * 1000)
+                        self.first_audio_ms.append(ms)
                         if self.on_first_audio is not None:
                             try:
                                 self.on_first_audio(clip, self._clock())
