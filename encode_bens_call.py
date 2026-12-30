@@ -259,7 +259,12 @@ def transcribe_to_srt(
     wav: Path, whisper_bin: str, model: str, language: str, out_dir: Path
 ) -> Path:
     """Run an openai-whisper-compatible CLI (default: mlx_whisper) to write an
-    SRT alongside the WAV. Returns the SRT path (`<wav_stem>.srt` in out_dir)."""
+    SRT alongside the WAV. Returns the SRT path (`<wav_stem>.srt` in out_dir).
+
+    Each 30 s window is decoded without the previous window's text as prompt:
+    with it, one hallucinated phrase feeds itself into every following window
+    and the captions repeat that phrase for up to half an hour (the October
+    14th call looped in 6 of 8 parts, 32 min of part 7)."""
     _run(
         [
             whisper_bin, str(wav),
@@ -267,6 +272,7 @@ def transcribe_to_srt(
             "-f", "srt",
             "-o", str(out_dir),
             "--language", language,
+            "--condition-on-previous-text", "False",
             "--verbose", "False",
         ],
         capture=True,  # keep the whisper progress bars out of the job log
