@@ -171,8 +171,15 @@ The flow, step by step:
 3. **Addressing.**
    - A line that starts with the wake name, or ends with it after a comma,
      is a question.
-   - The same speaker can ask a follow-up without the name for 10 seconds;
+   - The same speaker can ask a follow-up without the name for 30 seconds;
      anyone else speaking ends that window.
+   - The name alone after a question ("…? Chatbot?"), or a pointer back
+     ("there was a question for you"), takes the speaker's unanswered words
+     of the last minute as the question; a question that stops on "the",
+     "and"… waits 2 s for the rest of the sentence.
+   - The end of a turn is decided by Smart Turn v3 at a 300 ms pause, and a
+     likely question is answered speculatively (spoken only once the final
+     words match): [AI_ASSISTANT_LATENCY.md](AI_ASSISTANT_LATENCY.md) §8.
    - Every typed chat message is a question.
 4. **Answer.**
    - meeting-api adds the question's context (the transcript, the last 12
@@ -328,7 +335,7 @@ means checked in a real meeting, which has **not** happened yet (section
 | ANS-3 | **Not met** (section 6) | Sentence-by-sentence streaming is done; the 300 ms and 1.5 s targets are not reached on this hardware. |
 | LIS-1, LIS-2, LIS-3 | Done, tested | Wake name at the start, or at the end after a comma; typed messages are always questions. |
 | LIS-4, LIS-5 | Done, tested with fakes | Barge-in stops and drops all queued speech; under 250 ms of speech (coughs, noise) does not interrupt. Not timed live. |
-| LIS-6, LIS-7 | Done, tested | Follow-ups without the name for 10 s; silent when others talk; the full answer stays in the chat. |
+| LIS-6, LIS-7 | Done, tested | Follow-ups without the name for 30 s (10 s before 2026-12-30); silent when others talk; the full answer stays in the chat. |
 | LIS-8 | Done | It does not subscribe to itself, plus the echo-text guard. Barge-in relies on the listeners' browser echo cancellation. |
 
 ### Phase 4 – attachments and the capabilities in §8
@@ -386,6 +393,9 @@ piece to having its audio.
 
   A realistic total is 2.5–4 s. Each answer logs the real figures in
   meeting-api: `ASSISTANT latency | … question→speech=… first_audio=…`.
+  The first meeting measured 30–48 s, almost all of it waiting for a busy
+  engine; the measurement and the changes that followed are in
+  [AI_ASSISTANT_LATENCY.md](AI_ASSISTANT_LATENCY.md).
 - **Choice:** am_michael stays the default, as ANS-4 says. The four
   alternatives are equally fast. The difference is how they sound: listen
   to the samples.
