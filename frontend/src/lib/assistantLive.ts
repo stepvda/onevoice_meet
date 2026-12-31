@@ -14,8 +14,12 @@
  *                                           (null: nothing was kept)
  *
  * Nothing here is stored: a live line is shown until its transcript line is
- * in the chat (or it is dropped), then the stored line takes its place.
- * Packets from anyone but the assistant are ignored.
+ * in the chat, then the stored line takes its place. The final packet makes
+ * the chat fetch that line at once (`onStoredLine`), so it does not depend on
+ * the `chat-refetch` hint alone. A live line goes without a stored line only
+ * when the assistant kept nothing (`line_id: null`: its own voice, heard
+ * back) or the line never arrives. Packets from anyone but the assistant are
+ * ignored.
  */
 import { useEffect, useRef, useState, type RefObject } from "react";
 import {
@@ -36,10 +40,12 @@ const ORB_STATES: ReadonlySet<string> = new Set(["idle", "listening", "transcrib
 
 /** No state for this long (the assistant sends one every 5 s): show idle. */
 export const STATE_STALE_MS = 15_000;
-/** A live line without an update for this long is gone (its speaker left, a lost packet). */
-export const LIVE_STALE_MS = 20_000;
-/** After its final packet, a live line waits this long for its stored line. */
-export const FINAL_GRACE_MS = 6_000;
+/** A live line with no final and no update for this long is gone (its
+ * speaker left, a lost packet). An utterance is cut at 15 s at the latest. */
+export const LIVE_STALE_MS = 30_000;
+/** After its final packet, a live line stays until its stored line is in
+ * the chat (normally well under a second), at most this long. */
+export const FINAL_WAIT_MS = 60_000;
 const MAX_TEXT = 4000;
 
 export interface LiveLine {
@@ -113,7 +119,7 @@ export function applyLive(cur: ReadonlyMap<string, LiveLine>, msg: LiveMsg, now:
   return cur;
 }
 
-/** Drop lines whose stored line is in the chat, and stale ones. */
+/** Drop lines whose stored line is in the chat, and lost ones. */
 export function pruneLive(
   cur: ReadonlyMap<string, LiveLine>,
   storedIds: ReadonlySet<number>,
@@ -123,8 +129,7 @@ export function pruneLive(
   for (const [uid, l] of cur) {
     const gone =
       (l.lineId !== undefined && storedIds.has(l.lineId)) ||
-      (l.finalAt !== undefined && now - l.finalAt > FINAL_GRACE_MS) ||
-      now - l.at > LIVE_STALE_MS;
+      (l.finalAt !== undefined ? now - l.finalAt > FINAL_WAIT_MS : now - l.at > LIVE_STALE_MS);
     if (gone) {
       next ??= new Map(cur);
       next.delete(uid);
@@ -144,15 +149,21 @@ const IDLE: AssistantLive = { state: "idle", speaker: null, lines: new Map() };
 /**
  * The assistant's state and the live lines, from `assistantIdentity`'s
  * packets only. `storedIds`: the ids of the chat rows already loaded, so a
- * live line goes the moment its stored line is there.
+ * live line goes the moment its stored line is there. `onStoredLine`: called
+ * when a final names a line the chat does not have yet (fetch it now).
  */
 export function useAssistantLive(
   room: Room | null | undefined,
   assistantIdentity: string | null,
   storedIds: ReadonlySet<number>,
+  onStoredLine?: (lineId: number) => void,
 ): AssistantLive {
   const [live, setLive] = useState<AssistantLive>(IDLE);
   const stateAt = useRef(0);
+  const stored = useRef(storedIds);
+  stored.current = storedIds;
+  const onStored = useRef(onStoredLine);
+  onStored.current = onStoredLine;
 
   useEffect(() => {
     setLive(IDLE);
@@ -173,6 +184,9 @@ export function useAssistantLive(
         const lines = applyLive(cur.lines, msg, now);
         return lines === cur.lines ? cur : { ...cur, lines };
       });
+      if (msg.type === "final" && msg.line_id !== null && !stored.current.has(msg.line_id)) {
+        onStored.current?.(msg.line_id);
+      }
     };
     room.on(RoomEvent.DataReceived, onData);
     const timer = window.setInterval(() => {

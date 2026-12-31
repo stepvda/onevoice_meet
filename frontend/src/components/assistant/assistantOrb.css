@@ -105,19 +105,14 @@
   }
 }
 
-/* Thinking spins forward and transcribing backward, like the WebGL
-   orb's 6 rev/s vertical-axis spin. `rotate` composes with the
-   breathe animation's `transform: scale()`. */
+/* Thinking spins, like the WebGL orb's 6 rev/s vertical-axis spin;
+   transcribing looks like listening (see orbParams STATE_TO_PHASE).
+   `rotate` composes with the breathe animation's `transform: scale()`. */
 @media (prefers-reduced-motion: no-preference) {
-  .assistant-orb[data-state='thinking'] .assistant-orb__fallback,
-  .assistant-orb[data-state='transcribing'] .assistant-orb__fallback {
+  .assistant-orb[data-state='thinking'] .assistant-orb__fallback {
     animation:
       assistantOrbBreathe var(--assistant-orb-period, 1.7s) ease-in-out infinite,
       assistantOrbSpin 0.1675s linear infinite;
-  }
-
-  .assistant-orb[data-state='transcribing'] .assistant-orb__fallback {
-    animation-direction: normal, reverse;
   }
 }
 

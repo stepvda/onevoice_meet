@@ -17,7 +17,7 @@ vi.hoisted(() => {
 });
 vi.mock("livekit-client", () => ({ RoomEvent: {}, createAudioAnalyser: () => ({}) }));
 
-import { FINAL_GRACE_MS, LIVE_STALE_MS, applyLive, parseLive, pruneLive, type LiveLine } from "../assistantLive";
+import { FINAL_WAIT_MS, LIVE_STALE_MS, applyLive, parseLive, pruneLive, type LiveLine } from "../assistantLive";
 
 const enc = (o: unknown) => new TextEncoder().encode(JSON.stringify(o));
 
@@ -73,11 +73,14 @@ describe("live lines", () => {
     expect(lines.get("u1")?.lineId).toBe(42);
     // a partial after the final does not bring the old text back
     expect(applyLive(lines, partial(3, "what is the budget for"), 2100)).toBe(lines);
-    // still shown until line 42 is in the chat
+    // still shown until line 42 is in the chat: a slow chat sync never
+    // makes the words vanish (the stale rule is for lines with no final)
     expect(pruneLive(lines, new Set([41]), 2500).has("u1")).toBe(true);
+    expect(pruneLive(lines, new Set([41]), 2000 + LIVE_STALE_MS + 1).has("u1")).toBe(true);
     expect(pruneLive(lines, new Set([41, 42]), 2500).has("u1")).toBe(false);
-    // or until the grace period ends
-    expect(pruneLive(lines, new Set(), 2000 + FINAL_GRACE_MS + 1).has("u1")).toBe(false);
+    // dropped only if the line never arrives
+    expect(pruneLive(lines, new Set(), 2000 + FINAL_WAIT_MS - 1).has("u1")).toBe(true);
+    expect(pruneLive(lines, new Set(), 2000 + FINAL_WAIT_MS + 1).has("u1")).toBe(false);
   });
 
   it("go at once when nothing was kept, and when stale", () => {

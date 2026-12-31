@@ -72,7 +72,10 @@ export const PHASES = Object.keys(STATES) as OrbPhase[];
 const STATE_TO_PHASE: Readonly<Record<AssistantOrbState, OrbPhase>> = {
   idle: "idle",
   listening: "listening",
-  transcribing: "transcribing",
+  // Meet writes down everything people say, most of it not for the
+  // assistant: One Voice's fast "transcribing" spin read as "about to
+  // answer" after every sentence. Only thinking spins.
+  transcribing: "listening",
   thinking: "chatting",
   speaking: "speaking",
 };
@@ -105,7 +108,7 @@ export function lookForState(state: unknown): Readonly<OrbLook> {
 export const FALLBACK_PERIOD: Readonly<Record<AssistantOrbState, string>> = {
   idle: "5.2s",
   listening: "2.6s",
-  transcribing: "2.0s",
+  transcribing: "2.6s",
   thinking: "1.7s",
   speaking: "1.2s",
 };

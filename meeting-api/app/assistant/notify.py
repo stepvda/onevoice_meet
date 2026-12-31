@@ -14,6 +14,8 @@ import asyncio
 import json
 import logging
 
+import anyio
+
 from livekit import api as lk_api
 
 from app.livekit_client import livekit_api
@@ -61,18 +63,32 @@ async def _flush(room: str) -> None:
         _pending.pop(room, None)
 
 
+def _mark(room: str) -> None:
+    """In the event loop: note the change, start the room's sender if idle."""
+    _dirty.add(room)
+    if room not in _pending or _pending[room].done():
+        _pending[room] = asyncio.get_running_loop().create_task(_flush(room))
+
+
 def chat_changed(room: str | None) -> None:
-    """Tell every participant to pull chat changes. Never raises; callable
-    from sync code running inside the event loop thread or outside it."""
+    """Tell every participant to pull chat changes. Never raises.
+
+    Callable from the event loop and from a plain `def` endpoint, which
+    FastAPI runs in an anyio worker thread with no loop of its own: the
+    loop gets the work. Without that, a transcript line, a correction or a
+    notice reached nobody's chat until something else made it refetch. With
+    no loop at all (a plain thread, a sync test) it does nothing."""
     if not room:
         return
-    _dirty.add(room)
     try:
-        loop = asyncio.get_running_loop()
+        asyncio.get_running_loop()
     except RuntimeError:
-        return  # no loop (sync test path): readers poll on their own
-    if room not in _pending or _pending[room].done():
-        _pending[room] = loop.create_task(_flush(room))
+        try:
+            anyio.from_thread.run_sync(_mark, room)
+        except Exception:  # noqa: BLE001 — not an anyio worker thread
+            pass
+        return
+    _mark(room)
 
 
 async def set_room_state(room: str, state: dict | None) -> None:

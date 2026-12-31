@@ -206,13 +206,24 @@ The flow, step by step:
      meeting's people over the LiveKit data channel, topic
      `meet-assistant-live`. The chat shows them in italics under the last
      line; the stored transcript line replaces them when the person stops.
-     Live text is never stored.
+     Live text is not stored as such.
+   - Everything said is written down and stays in the chat, addressed to the
+     assistant or not. When the person stops, the agent stores the line and
+     sends a final packet with its id; the chat fetches that line at once
+     (besides meeting-api's `chat-refetch` hint) and keeps the live words
+     until it is there. If the final recognition finds nothing usable (a
+     dropped or degenerate result, a known hallucination) after live words
+     were shown, those words are stored as the line (`stt: "live"`). Only
+     the assistant's own voice, heard back through someone's speakers, is
+     not kept: its live words go.
    - The same channel carries the assistant's state every time it changes
      and every 5 s: listening (with who speaks), transcribing, thinking,
      speaking or idle. The chat's assistant bar shows it as an orb (voice
      mode's sphere from TI One Voice, three.js, a CSS orb without WebGL)
      that follows the level of the voice it attends to, with the state in
-     words next to it.
+     words next to it. Only thinking spins: transcribing (writing a line
+     down, after every sentence) looks like listening, so the orb does not
+     seem about to answer what was not said to it.
    - Destinations: the human participants the agent sees (no viewers, no
      recorders), the same people who may read the chat. Browsers accept
      these packets only from the assistant's identity.

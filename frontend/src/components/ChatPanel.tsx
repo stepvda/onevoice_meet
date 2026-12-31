@@ -217,7 +217,7 @@ export default function ChatPanel({ open, onClose, isOwner = false, meetingId = 
   // The assistant's live channel: its state (the orb) and the words of people
   // still speaking, shown until their transcript line is in the chat.
   const storedIds = useMemo(() => new Set(messages.map((m) => m.id)), [messages]);
-  const live = useAssistantLive(room, assistant?.identity ?? null, storedIds);
+  const live = useAssistantLive(room, assistant?.identity ?? null, storedIds, refetch);
   const liveLines = useMemo(
     () => [...live.lines.values()].filter((l) => l.lineId === undefined || !storedIds.has(l.lineId)),
     [live.lines, storedIds],

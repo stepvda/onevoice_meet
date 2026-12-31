@@ -20,7 +20,7 @@ const HEX = /^#[0-9a-f]{6}$/;
 
 describe("assistant orb look", () => {
   it("maps every Meet state to a One Voice look", () => {
-    expect(MEET_STATES.map(phaseForState)).toEqual(["idle", "listening", "transcribing", "chatting", "speaking"]);
+    expect(MEET_STATES.map(phaseForState)).toEqual(["idle", "listening", "listening", "chatting", "speaking"]);
     for (const s of MEET_STATES) {
       const look = lookForState(s);
       expect(look).toBe(STATES[phaseForState(s)]);
@@ -42,14 +42,13 @@ describe("assistant orb look", () => {
     ]);
   });
 
-  it("spins forward while thinking and backward while transcribing, equally fast", () => {
-    const thinking = lookForState("thinking").spin;
-    const transcribing = lookForState("transcribing").spin;
-    expect(thinking).toBeGreaterThan(0);
-    expect(transcribing).toBeLessThan(0);
-    expect(Math.abs(transcribing)).toBe(thinking);
+  it("spins fast only while thinking: writing down what was said looks like listening", () => {
+    expect(lookForState("thinking").spin).toBeGreaterThan(1);
+    expect(lookForState("transcribing")).toBe(lookForState("listening"));
+    // One Voice's own transcribing look is kept as ported, just not used.
+    expect(STATES.transcribing.spin).toBeLessThan(0);
     // The resting states turn slowly forward.
-    for (const s of ["idle", "listening", "speaking"] as const) {
+    for (const s of ["idle", "listening", "transcribing", "speaking"] as const) {
       expect(lookForState(s).spin).toBeGreaterThan(0);
       expect(lookForState(s).spin).toBeLessThan(1);
     }

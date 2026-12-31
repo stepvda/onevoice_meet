@@ -344,6 +344,7 @@ class AssistantSession:
         self.answers = 0
         self.interruptions = 0
         self.echo_dropped = 0
+        self.live_kept = 0  # lines whose final recognition failed: the live words were kept
         self.corrections = 0
         self.speculative = 0
         self.speculative_used = 0
@@ -425,6 +426,7 @@ class AssistantSession:
             "speculative": self.speculative,
             "speculative_used": self.speculative_used,
             "live_sent": self.live_sent,
+            "live_kept": self.live_kept,
             "smart_turn_ms_p50": p50(getattr(self.services.turn, "ms", None) or []),
             "failed": self.failed,
         }
@@ -592,9 +594,9 @@ class AssistantSession:
             return
         uid = uuid.uuid4().hex
         live = self._live.pop(c.track_sid, None)
-        shown = False
+        shown, shown_text = False, ""
         if live is not None and live["start"] == getattr(utt, "start_sample", None):
-            uid, shown = live["uid"], live["seq"] > 0
+            uid, shown, shown_text = live["uid"], live["seq"] > 0, live["text"]
         elif live is not None and live["seq"]:
             self._publish({"type": "final", "uid": live["uid"], "line_id": None})
         done_at = self._clock()
@@ -613,21 +615,23 @@ class AssistantSession:
                 and rec["n"] == len(utt.audio)):
             early = rec["task"]
         self._spawn(self._recognise(c.identity, c.name, utt.audio, t_start, t_end, uid, done_at,
-                                    speech_end=speech_end, early=early, shown=shown))
+                                    speech_end=speech_end, early=early, shown=shown, shown_text=shown_text))
 
     async def _recognise(self, identity: str, name: str, audio: np.ndarray, t_start: float, t_end: float, uid: str,
                          done_at: float, speech_end: float | None = None, early: asyncio.Future | None = None,
-                         shown: bool = False) -> None:
+                         shown: bool = False, shown_text: str = "") -> None:
         self._recognising += 1
         line_id = None
         try:
-            line_id = await self._recognise_line(identity, name, audio, t_start, t_end, uid, done_at, speech_end, early)
+            line_id = await self._recognise_line(identity, name, audio, t_start, t_end, uid, done_at, speech_end, early,
+                                                 shown_text)
         finally:
             self._recognising -= 1
             if shown:  # its live text gives way to the line (or goes: nothing was said)
                 self._publish({"type": "final", "uid": uid, "line_id": line_id})
 
-    async def _recognise_line(self, identity, name, audio, t_start, t_end, uid, done_at, speech_end, early) -> int | None:
+    async def _recognise_line(self, identity, name, audio, t_start, t_end, uid, done_at, speech_end, early,
+                              shown_text: str = "") -> int | None:
         text = stt = ""
         if early is not None:
             try:
@@ -637,10 +641,15 @@ class AssistantSession:
         if not text:
             text, stt = await self._transcribe(identity, name, audio, t_start, t_end, uid)
         stt_ms = max(0, int((self._clock() - done_at) * 1000))
-        if not text:
-            return None
-        if blocklist_match(text):
-            return None
+        if not text or blocklist_match(text):
+            if not shown_text:
+                return None
+            # Everyone saw these words while they were said: they stay. The
+            # final recognition found nothing usable (dropped, degenerate, a
+            # known hallucination); the live guess, checked the same way
+            # when shown, heard them.
+            text, stt = shown_text, "live"
+            self.live_kept += 1
         if wake.is_echo(text, self.speaker.recent_texts()):
             self.echo_dropped += 1
             return None

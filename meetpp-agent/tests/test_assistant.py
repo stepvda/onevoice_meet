@@ -765,11 +765,12 @@ async def test_live_text_while_speaking_then_the_final_line_replaces_it(monkeypa
     assert finals == [{"v": 1, "type": "final", "uid": partials[0]["uid"], "line_id": 101}]
 
 
-async def test_live_text_is_dropped_when_nothing_is_kept_and_never_from_tier_1(monkeypatch):
+async def test_live_words_stay_when_the_final_recognition_finds_nothing(monkeypatch):
     from agent.vad import Progress, Utterance
 
     monkeypatch.setattr(sessmod, "encode_opus", lambda a: b"ogg")
-    s = _live_session(FakeTier2(["Good morning everyone"]))
+    api = FakeApi()
+    s = _live_session(FakeTier2(["Good morning everyone"]), api)
     c = LiveCons()
     s._on_progress(c, Progress(audio=np.zeros(16000, np.float32), start_sample=0, speech_ms=700))
     await _drain(s)
@@ -778,13 +779,69 @@ async def test_live_text_is_dropped_when_nothing_is_kept_and_never_from_tier_1(m
     s._on_utterance(c, Utterance(audio=np.zeros(16000, np.float32), start_sample=0, end_sample=16000, speech_ms=700),
                     0.0, 1.0)
     await _drain(s, 40)
-    assert s._room.local_participant.sent[-1][0] == {"v": 1, "type": "final", "uid": uid, "line_id": None}
+    lines = [b for _m, p, b in api.calls if p == "/lines"]
+    assert [(b["text"], b["stt"], b["utt_id"]) for b in lines] == [("Good morning everyone", "live", uid)]
+    final = s._room.local_participant.sent[-1][0]
+    assert final["type"] == "final" and final["uid"] == uid and isinstance(final["line_id"], int)
+    assert s.live_kept == 1 and s.health()["live_kept"] == 1
+
+
+async def test_live_words_win_over_a_known_hallucination(monkeypatch):
+    from agent.vad import Progress, Utterance
+
+    monkeypatch.setattr(sessmod, "encode_opus", lambda a: b"ogg")
+    api = FakeApi()
+    s = _live_session(FakeTier2(["Thank you so much Bob"]), api)
+    c = LiveCons()
+    s._on_progress(c, Progress(audio=np.zeros(16000, np.float32), start_sample=0, speech_ms=700))
+    await _drain(s)
+    s.services.tier2.texts = ["Thank you."]  # on the blocklist (Whisper says it on silence)
+    s._on_utterance(c, Utterance(audio=np.zeros(16000, np.float32), start_sample=0, end_sample=16000, speech_ms=700),
+                    0.0, 1.0)
+    await _drain(s, 40)
+    assert [b["text"] for _m, p, b in api.calls if p == "/lines"] == ["Thank you so much Bob"]
+
+
+async def test_nothing_shown_and_nothing_heard_keeps_nothing_and_tier_1_shows_no_live_text(monkeypatch):
+    from agent.vad import Progress, Utterance
+
+    monkeypatch.setattr(sessmod, "encode_opus", lambda a: b"ogg")
+    api = FakeApi()
+    s = _live_session(FakeTier2([""]), api)
+    s._on_utterance(LiveCons(), Utterance(audio=np.zeros(16000, np.float32), start_sample=0, end_sample=16000,
+                                          speech_ms=700), 0.0, 1.0)
+    await _drain(s, 40)
+    assert [p for _m, p, _b in api.calls if p == "/lines"] == []
+    assert s._room.local_participant.sent == []
     # tier 2 down: no live text at all (tier 1 is too slow on turn)
     s2 = _live_session(FakeTier2(["hello there"]))
     s2.services.tier2.up = False
-    s2._on_progress(c, Progress(audio=np.zeros(16000, np.float32), start_sample=0, speech_ms=700))
+    s2._on_progress(LiveCons(), Progress(audio=np.zeros(16000, np.float32), start_sample=0, speech_ms=700))
     await _drain(s2)
     assert s2._room.local_participant.sent == []
+
+
+async def test_live_words_of_its_own_voice_go(monkeypatch):
+    """Heard back through someone's speakers, the assistant's own answer is
+    no person's line: the live text (if any slipped through) goes."""
+    from agent.vad import Progress, Utterance
+
+    monkeypatch.setattr(sessmod, "encode_opus", lambda a: b"ogg")
+    api = FakeApi()
+    sp = FakeSpeaker()
+    s = _live_session(FakeTier2(["The budget"]), api)
+    s.speaker = sp
+    c = LiveCons()
+    s._on_progress(c, Progress(audio=np.zeros(16000, np.float32), start_sample=0, speech_ms=700))
+    await _drain(s)
+    uid = s._room.local_participant.sent[-1][0]["uid"]
+    sp.said.append((1, "The budget is approved and Maria sends the minutes."))
+    s.services.tier2.texts = ["The budget is approved and Maria sends the minutes."]
+    s._on_utterance(c, Utterance(audio=np.zeros(16000, np.float32), start_sample=0, end_sample=16000, speech_ms=700),
+                    0.0, 1.0)
+    await _drain(s, 40)
+    assert [p for _m, p, _b in api.calls if p == "/lines"] == []
+    assert s._room.local_participant.sent[-1][0] == {"v": 1, "type": "final", "uid": uid, "line_id": None}
 
 
 async def test_live_text_skips_its_own_voice(monkeypatch):
