@@ -15,12 +15,13 @@ vi.hoisted(() => {
   (globalThis as Record<string, unknown>).localStorage = mem();
   (globalThis as Record<string, unknown>).sessionStorage = mem();
 });
-vi.mock("livekit-client", () => ({ RoomEvent: {} }));
+vi.mock("livekit-client", () => ({ RoomEvent: {}, createAudioAnalyser: () => ({}) }));
 
 import i18n from "i18next";
 import { initReactI18next } from "react-i18next";
 import { renderToString } from "react-dom/server";
-import { AssistantBubble, NoticeRow, TranscriptLine } from "../../components/assistant/AssistantRows";
+import { AssistantBubble, LiveTranscriptLine, NoticeRow, TranscriptLine } from "../../components/assistant/AssistantRows";
+import AssistantBar from "../../components/assistant/AssistantBar";
 import { EndMeetingDialog, acknowledgeAssistant, assistantAcknowledged } from "../../components/assistant/AssistantDialogs";
 import { isAssistantIdentity, readAssistantState } from "../assistant";
 import type { ChatMessageDTO } from "../api";
@@ -140,5 +141,43 @@ describe("assistant state and dialogs", () => {
     expect(html).toContain('data-testid="end-no-save"');
     expect(html).toContain('data-testid="end-cancel"');
     expect(renderToString(<EndMeetingDialog open={false} onCancel={() => {}} onEnd={async () => {}} download={async () => {}} />)).toBe("");
+  });
+});
+
+describe("live text and the orb", () => {
+  const state = {
+    id: "a1", status: "active" as const, identity: "ai-assistant-a1", name: "Chatbot (AI assistant)",
+    wake_name: "Chatbot", inviter_identity: "user-1", inviter_name: "Ann", since: at,
+  };
+  const room = { getParticipantByIdentity: (id: string) => (id === "user-2" ? { name: "Bob" } : undefined) };
+
+  it("shows the orb with what the assistant does, next to the listening indicator", () => {
+    const bar = (live: { state: "idle" | "listening" | "thinking"; speaker: string | null }) =>
+      renderToString(
+        <AssistantBar roomName="r" meetingTitle="m" enabled state={state} myIdentity="user-1" isOwner={false}
+          hasTranscript live={live} room={room as never} />,
+      );
+    const listening = bar({ state: "listening", speaker: "user-2" });
+    expect(listening).toContain('data-state="listening"');
+    expect(listening).toContain("Listening to Bob");
+    expect(listening).toContain('data-testid="assistant-listening"');
+    expect(listening).toContain("assistant-orb");
+    expect(bar({ state: "listening", speaker: "user-1" })).toContain("Listening to you");
+    expect(bar({ state: "thinking", speaker: null })).toContain("Thinking…");
+    expect(bar({ state: "idle", speaker: null })).toContain("Say “Chatbot” to ask");
+    // no assistant in the meeting: no orb
+    const none = renderToString(
+      <AssistantBar roomName="r" meetingTitle="m" enabled state={null} myIdentity="user-1" isOwner={false} hasTranscript={false} />,
+    );
+    expect(none).not.toContain("assistant-orb");
+  });
+
+  it("shows a person's words while they speak, marked as live", () => {
+    const html = renderToString(
+      <LiveTranscriptLine line={{ uid: "u1", identity: "user-2", name: "Bob", text: "what is the budget", seq: 2, at: Date.parse(at) }} />,
+    );
+    expect(html).toContain('data-kind="live"');
+    expect(html).toMatch(/Bob(<!-- -->)?:/);
+    expect(html).toContain("what is the budget");
   });
 });

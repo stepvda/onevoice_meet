@@ -1,0 +1,150 @@
+/* ============================================================
+   AssistantOrb: the box, the WebGL canvas and the CSS fallback.
+   Ported from TI One Voice's VoiceOrb.css (the stage mask and the
+   no-WebGL crystal orb). Everything is scoped under .assistant-orb
+   and the keyframes are prefixed, so nothing leaks into Meet.
+   AssistantOrb.tsx sets on the root, per state:
+     --assistant-orb-size    the box edge (px)
+     --assistant-orb-color   rim / highlight colour
+     --assistant-orb-core    body colour
+     --assistant-orb-period  breathe period of the fallback
+   ============================================================ */
+
+.assistant-orb {
+  position: relative;
+  display: inline-block;
+  flex: none;
+  vertical-align: middle;
+  /* Decoration: never intercept a click or a scroll. */
+  pointer-events: none;
+}
+
+.assistant-orb * {
+  pointer-events: none;
+}
+
+/* The only element that paints. The radial mask fades the halo to
+   fully transparent before the box edge, so the square canvas never
+   shows as a square. */
+.assistant-orb__stage {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  -webkit-mask-image: radial-gradient(
+    closest-side,
+    rgba(0, 0, 0, 1) 0%,
+    rgba(0, 0, 0, 1) 40%,
+    rgba(0, 0, 0, 0.55) 68%,
+    rgba(0, 0, 0, 0) 100%
+  );
+  mask-image: radial-gradient(
+    closest-side,
+    rgba(0, 0, 0, 1) 0%,
+    rgba(0, 0, 0, 1) 40%,
+    rgba(0, 0, 0, 0.55) 68%,
+    rgba(0, 0, 0, 0) 100%
+  );
+}
+
+/* Created by orbScene.ts and appended to the stage. */
+.assistant-orb__canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* ------------------------------------------------------------
+   CSS-only fallback: no WebGL2, three.js failed to load, the
+   context was lost, or the orb threw. Hard-stop conic wedges as
+   facets and a thin bright rim: the shader's crystal, in CSS.
+   ------------------------------------------------------------ */
+.assistant-orb__fallback {
+  width: 78%;
+  height: 78%;
+  border-radius: 50%;
+  /* For browsers without color-mix(): a plain two-colour sphere. */
+  background: radial-gradient(
+    circle at 36% 30%,
+    var(--assistant-orb-color, #5c82d8) 0%,
+    var(--assistant-orb-core, #1b2b4d) 70%
+  );
+  background:
+    radial-gradient(circle at 36% 30%, rgba(255, 255, 255, 0.4) 0%, rgba(255, 255, 255, 0) 26%),
+    conic-gradient(
+      from 15deg at 50% 50%,
+      color-mix(in srgb, var(--assistant-orb-color, #5c82d8) 55%, transparent) 0deg 40deg,
+      color-mix(in srgb, var(--assistant-orb-core, #1b2b4d) 45%, transparent) 40deg 95deg,
+      color-mix(in srgb, var(--assistant-orb-color, #5c82d8) 35%, transparent) 95deg 150deg,
+      color-mix(in srgb, var(--assistant-orb-core, #1b2b4d) 55%, transparent) 150deg 210deg,
+      color-mix(in srgb, var(--assistant-orb-color, #5c82d8) 50%, transparent) 210deg 265deg,
+      color-mix(in srgb, var(--assistant-orb-core, #1b2b4d) 40%, transparent) 265deg 320deg,
+      color-mix(in srgb, var(--assistant-orb-color, #5c82d8) 45%, transparent) 320deg 360deg
+    );
+  /* One Voice's 1.5 px rim and 30 px glow are sized for a ~260 px stage;
+     here they scale with the box (the rim never thinner than 1 px). */
+  box-shadow:
+    inset 0 0 0 max(1px, calc(var(--assistant-orb-size, 44px) * 0.008))
+      color-mix(in srgb, var(--assistant-orb-color, #5c82d8) 75%, white),
+    0 0 calc(var(--assistant-orb-size, 44px) * 0.12)
+      color-mix(in srgb, var(--assistant-orb-color, #5c82d8) 40%, transparent);
+  transition: background 600ms ease;
+  animation: assistantOrbBreathe var(--assistant-orb-period, 5.2s) ease-in-out infinite;
+}
+
+@keyframes assistantOrbBreathe {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.85;
+  }
+  50% {
+    transform: scale(1.05);
+    opacity: 1;
+  }
+}
+
+/* Thinking spins forward and transcribing backward, like the WebGL
+   orb's 6 rev/s vertical-axis spin. `rotate` composes with the
+   breathe animation's `transform: scale()`. */
+@media (prefers-reduced-motion: no-preference) {
+  .assistant-orb[data-state='thinking'] .assistant-orb__fallback,
+  .assistant-orb[data-state='transcribing'] .assistant-orb__fallback {
+    animation:
+      assistantOrbBreathe var(--assistant-orb-period, 1.7s) ease-in-out infinite,
+      assistantOrbSpin 0.1675s linear infinite;
+  }
+
+  .assistant-orb[data-state='transcribing'] .assistant-orb__fallback {
+    animation-direction: normal, reverse;
+  }
+}
+
+@keyframes assistantOrbSpin {
+  from {
+    rotate: 0deg;
+  }
+  to {
+    rotate: 360deg;
+  }
+}
+
+/* Reduced motion is a hard stop: the WebGL orb paints one static frame
+   per state and this removes every CSS animation and transition. */
+@media (prefers-reduced-motion: reduce) {
+  .assistant-orb__fallback {
+    animation: none;
+    transition: none;
+    opacity: 0.9;
+  }
+}
+
+/* Forced colours: the orb carries nothing the bar's text does not say,
+   so hide it rather than let the UA repaint it as a flat disc. The box
+   keeps its space so the bar does not reflow. */
+@media (forced-colors: active) {
+  .assistant-orb {
+    visibility: hidden;
+  }
+}

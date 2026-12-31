@@ -17,7 +17,8 @@ import {
   useAssistantState,
 } from "../lib/assistant";
 import AssistantBar from "./assistant/AssistantBar";
-import { AssistantBubble, NoticeRow, TranscriptLine } from "./assistant/AssistantRows";
+import { AssistantBubble, LiveTranscriptLine, NoticeRow, TranscriptLine } from "./assistant/AssistantRows";
+import { useAssistantLive } from "../lib/assistantLive";
 
 // Use the system font ("native") set so we don't depend on jsdelivr/CDN
 // emoji sprite assets — those were getting blocked by our CSP / not loading
@@ -213,6 +214,20 @@ export default function ChatPanel({ open, onClose, isOwner = false, meetingId = 
     return m;
   }, [messages]);
 
+  // The assistant's live channel: its state (the orb) and the words of people
+  // still speaking, shown until their transcript line is in the chat.
+  const storedIds = useMemo(() => new Set(messages.map((m) => m.id)), [messages]);
+  const live = useAssistantLive(room, assistant?.identity ?? null, storedIds);
+  const liveLines = useMemo(
+    () => [...live.lines.values()].filter((l) => l.lineId === undefined || !storedIds.has(l.lineId)),
+    [live.lines, storedIds],
+  );
+  const liveText = liveLines.map((l) => l.text).join("\n");
+  useEffect(() => {
+    if (!open || !scrollerRef.current) return;
+    if (stickToBottomRef.current) scrollerRef.current.scrollTop = scrollerRef.current.scrollHeight;
+  }, [liveText, open]);
+
   // ─── Send actions ──────────────────────────────────────────────────
 
   async function sendText() {
@@ -379,6 +394,9 @@ export default function ChatPanel({ open, onClose, isOwner = false, meetingId = 
         myIdentity={myIdentity}
         isOwner={isOwner}
         hasTranscript={messages.some((m) => m.kind === "transcript" || m.kind === "assistant")}
+        live={live}
+        room={room}
+        active={open}
       />
 
       {messages.some((m) => m.pinned_at) && (
@@ -458,6 +476,9 @@ export default function ChatPanel({ open, onClose, isOwner = false, meetingId = 
             />
           );
         })}
+        {liveLines.map((l) => (
+          <LiveTranscriptLine key={l.uid} line={l} />
+        ))}
       </div>
 
       {replyTo && (

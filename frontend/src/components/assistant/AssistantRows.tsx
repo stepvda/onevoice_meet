@@ -12,6 +12,7 @@ import {
   Mic, PencilLine, Video,
 } from "lucide-react";
 import type { ChatCard, ChatMessageDTO } from "../../lib/api";
+import type { LiveLine } from "../../lib/assistantLive";
 
 function time(iso: string): string {
   return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -66,6 +67,27 @@ export function TranscriptLine({ msg }: { msg: ChatMessageDTO }) {
           )}
         </>
       )}
+    </div>
+  );
+}
+
+// ─── live line (the words so far, while the person still speaks) ────────
+
+export function LiveTranscriptLine({ line }: { line: LiveLine }) {
+  const { t } = useTranslation();
+  return (
+    <div
+      data-testid={`chat-live-${line.uid}`}
+      data-kind="live"
+      className="px-1 text-[13px] leading-snug text-slate-400"
+      title={t("assistant.liveTitle", { defaultValue: "Being recognised while it is said: the transcript line replaces it" })}
+    >
+      <span className="text-[10px] text-slate-500 mr-1.5 tabular-nums">{time(new Date(line.at).toISOString())}</span>
+      <Mic size={10} className="inline text-sky-400 mr-1 -mt-0.5 animate-pulse" aria-hidden />
+      <span className="font-medium text-slate-300">{line.name}:</span> <span className="italic">{line.text}</span>
+      <span className="inline-block ml-0.5 w-1.5 animate-pulse text-sky-300" aria-hidden>
+        …
+      </span>
     </div>
   );
 }

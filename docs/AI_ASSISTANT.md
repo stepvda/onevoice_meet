@@ -171,8 +171,15 @@ The flow, step by step:
 3. **Addressing.**
    - A line that starts with the wake name, or ends with it after a comma,
      is a question.
-   - The same speaker can ask a follow-up without the name for 30 seconds;
-     anyone else speaking ends that window.
+   - Without the name, only a reply to a question the assistant just asked
+     that person ("Would you like me to open it?", not "Anything else?"),
+     within 10 seconds of the end of its speech; anyone else speaking ends
+     that window. "Yes" and "no" count as replies there, and also after the
+     name ("Chatbot, yes.") for two minutes. The name alone ("Chatbot?") gets
+     "Yes?" and the same 10-second window. Everything else needs the name.
+     (Until 2026-12-31 every answer opened a 30-second window, and every
+     answer in it opened a new one: the assistant answered everything its
+     asker said near it.)
    - The name alone after a question ("…? Chatbot?"), or a pointer back
      ("there was a question for you"), takes the speaker's unanswered words
      of the last minute as the question; a question that stops on "the",
@@ -189,10 +196,27 @@ The flow, step by step:
      pieces, synthesises them one after another and plays them in 20 ms
      frames.
 5. **Barge-in.** Every 30 ms the agent checks whether a human is talking.
-   If so, it drops the queued audio and the pending pieces, reports the
-   answer as "interrupted" and opens the follow-up window for that speaker.
-   The full answer stays in the chat.
-6. **Correction (TRA-6..10).**
+   If so, it drops the queued audio and the pending pieces and reports the
+   answer as "interrupted". Talking over it opens no window without the
+   name. The full answer stays in the chat.
+6. **Live text and the orb (§Live).**
+   - While a person speaks, the agent recognises their words so far every
+     0.7 s (tier 2 only, `priority=interim`: run only on free capacity, never
+     queued, so it never delays a transcript line) and sends them to the
+     meeting's people over the LiveKit data channel, topic
+     `meet-assistant-live`. The chat shows them in italics under the last
+     line; the stored transcript line replaces them when the person stops.
+     Live text is never stored.
+   - The same channel carries the assistant's state every time it changes
+     and every 5 s: listening (with who speaks), transcribing, thinking,
+     speaking or idle. The chat's assistant bar shows it as an orb (voice
+     mode's sphere from TI One Voice, three.js, a CSS orb without WebGL)
+     that follows the level of the voice it attends to, with the state in
+     words next to it.
+   - Destinations: the human participants the agent sees (no viewers, no
+     recorders), the same people who may read the chat. Browsers accept
+     these packets only from the assistant's identity.
+7. **Correction (TRA-6..10).**
    1. After each line, meeting-api asks the local model for
       recognition-only fixes over the last 5 lines or 60 seconds.
    2. It rejects anything that changes more than a third of the words.
@@ -201,7 +225,7 @@ The flow, step by step:
    4. A fix is applied only if the audio supports it. The line changes in
       place, carries a "corrected" mark with the original text, and the
       download uses the corrected text.
-7. **End.**
+8. **End.**
    - When the assistant was in the meeting, End shows a dialog: download and
      end, end without saving, or cancel.
    - The download is a text file, using the room token, so no login is
@@ -335,7 +359,7 @@ means checked in a real meeting, which has **not** happened yet (section
 | ANS-3 | **Not met** (section 6) | Sentence-by-sentence streaming is done; the 300 ms and 1.5 s targets are not reached on this hardware. |
 | LIS-1, LIS-2, LIS-3 | Done, tested | Wake name at the start, or at the end after a comma; typed messages are always questions. |
 | LIS-4, LIS-5 | Done, tested with fakes | Barge-in stops and drops all queued speech; under 250 ms of speech (coughs, noise) does not interrupt. Not timed live. |
-| LIS-6, LIS-7 | Done, tested | Follow-ups without the name for 30 s (10 s before 2026-12-30); silent when others talk; the full answer stays in the chat. |
+| LIS-6, LIS-7 | Done, tested | Without the name only a reply to a question it asked that person, within 10 s (2026-12-31; a 30 s window after every answer before); silent when others talk; the full answer stays in the chat. |
 | LIS-8 | Done | It does not subscribe to itself, plus the echo-text guard. Barge-in relies on the listeners' browser echo cancellation. |
 
 ### Phase 4 – attachments and the capabilities in §8
@@ -529,6 +553,7 @@ unchanged.
 | `ASSISTANT_CORRECTION_ENABLED`, `ASSISTANT_LLM_*` | Self-correction model; empty means the Meet++ `LLM_*`. It must be on `ASSISTANT_LOCAL_AI_HOSTS`. |
 | `ASSISTANT_MAX_HOURS`, `ASSISTANT_TIMEZONE` | 12, Europe/Brussels. |
 | `ASSISTANT_STT_LANGUAGE` (meetpp-agent) | en. |
+| `ASSISTANT_LIVE_TEXT` (meetpp-agent) | 1: live text and the orb's state over the data channel; 0: neither (the orb stays idle). |
 | `ONEVOICE_API_URL` | https://one.witysk.org |
 
 It also needs Meet++'s agent and speech service (`MEETPP_INTERNAL_SECRET`,

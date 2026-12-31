@@ -2,13 +2,18 @@
  * Under the chat panel's "Chat" header (INV-1, IND-1, IND-2): the Invite AI
  * assistant button, which becomes the red "listening" state while the
  * assistant is in the meeting, plus Remove (inviter or host, Q-2) and the
- * transcript download (END-2).
+ * transcript download (END-2). While it is here, the orb shows what it does
+ * (listening, writing it down, thinking, speaking: the live channel), moving
+ * with the voice it attends to, as voice mode's orb in TI One Voice.
  */
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Bot, Download, Loader2, X } from "lucide-react";
+import type { Room } from "livekit-client";
 import { getAccessToken } from "../../lib/auth";
 import { assistantApi, chatApi, type AssistantRoomState } from "../../lib/assistant";
+import { useOrbLevel, type AssistantLive, type OrbHandle, type OrbState } from "../../lib/assistantLive";
+import AssistantOrb from "./AssistantOrb";
 
 interface Props {
   roomName: string;
@@ -18,12 +23,38 @@ interface Props {
   myIdentity: string;
   isOwner: boolean;
   hasTranscript: boolean;
+  /** The live channel (state + speaker); idle when absent. */
+  live?: Pick<AssistantLive, "state" | "speaker">;
+  room?: Room | null;
+  /** The chat panel is open: only then does the orb follow audio levels. */
+  active?: boolean;
 }
 
-export default function AssistantBar({ roomName, meetingTitle, enabled, state, myIdentity, isOwner, hasTranscript }: Props) {
+const IDLE_LIVE = { state: "idle" as OrbState, speaker: null };
+
+export default function AssistantBar({
+  roomName, meetingTitle, enabled, state, myIdentity, isOwner, hasTranscript, live = IDLE_LIVE, room = null,
+  active = true,
+}: Props) {
   const { t } = useTranslation();
   const [busy, setBusy] = useState<"invite" | "remove" | "download" | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
+  const orbRef = useRef<OrbHandle | null>(null);
+  useOrbLevel(room, live, state?.identity ?? null, orbRef, active && !!state);
+
+  function speakerName(identity: string | null): string {
+    if (!identity) return "";
+    if (identity === myIdentity) return t("assistant.you", { defaultValue: "you" });
+    return room?.getParticipantByIdentity(identity)?.name || identity;
+  }
+
+  const stateLabel: Record<OrbState, string> = {
+    idle: t("assistant.stateIdle", { wake: state?.wake_name ?? "", defaultValue: "Say “{{wake}}” to ask" }),
+    listening: t("assistant.stateListening", { name: speakerName(live.speaker), defaultValue: "Listening to {{name}}" }),
+    transcribing: t("assistant.stateTranscribing", { defaultValue: "Writing it down" }),
+    thinking: t("assistant.stateThinking", { defaultValue: "Thinking…" }),
+    speaking: t("assistant.stateSpeaking", { defaultValue: "Speaking" }),
+  };
 
   async function invite() {
     setMsg(null);
@@ -77,6 +108,22 @@ export default function AssistantBar({ roomName, meetingTitle, enabled, state, m
   return (
     <div className="px-3 py-2 border-b border-primary-700 flex flex-col gap-1.5" data-testid="assistant-bar">
       <div className="flex items-center gap-2 flex-wrap">
+        {state && (
+          <div className="flex items-center gap-2 min-w-0" data-testid="assistant-live" data-state={live.state}>
+            {/* One Voice's idle look is too dim to read at 40 px on the panel's navy:
+                its small agent orb's boosts, for idle only (they fade, never jump). */}
+            <AssistantOrb
+              ref={orbRef}
+              state={live.state}
+              size={40}
+              glowBoost={live.state === "idle" ? 0.9 : 0}
+              solidBoost={live.state === "idle" ? 0.35 : 0}
+            />
+            <span className="text-[11px] text-slate-300 truncate max-w-[9rem]" data-testid="assistant-state">
+              {stateLabel[live.state]}
+            </span>
+          </div>
+        )}
         {state ? (
           <div
             data-testid="assistant-listening"
