@@ -10,11 +10,11 @@ kept for 6 months (180 days):
   /var/log/meet/requests.log  One line per HTTP request (method, path,
                               status, duration, client IP, user-agent).
                               Written by the middleware in `main.py`.
-  /var/log/meet/db.log        SQLAlchemy engine logs — emitted SQL,
-                              connection lifecycle, ROLLBACKs. Default
-                              level INFO so SELECT queries don't drown the
-                              file; bump to DEBUG via LOG_DB_LEVEL to see
-                              every statement.
+  /var/log/meet/db.log        SQLAlchemy engine logs. Default level
+                              WARNING: warnings and errors only. Set
+                              LOG_DB_LEVEL=INFO to log every statement with
+                              its parameters (hundreds of MB a day), DEBUG
+                              to add result rows.
 
 `GzipTimedRotatingFileHandler` is the stock `TimedRotatingFileHandler`
 that also gzips the just-rotated file after each midnight rollover.
@@ -105,7 +105,7 @@ def setup_logging() -> None:
 
     _app_handler = _make_handler("app.log", level=logging.INFO)
     _requests_handler = _make_handler("requests.log", level=logging.INFO)
-    _db_handler = _make_handler("db.log", level=logging.INFO)
+    _db_handler = _make_handler("db.log", level=logging.DEBUG)  # the logger level decides
 
     # Root logger → app.log + stdout (so `docker logs` still works).
     root = logging.getLogger()
@@ -127,10 +127,10 @@ def setup_logging() -> None:
         req_logger.removeHandler(h)
     req_logger.addHandler(_requests_handler)
 
-    # SQLAlchemy → db.log. Level controllable via env so verbose query
-    # logging is opt-in.
-    sa_level_name = os.environ.get("LOG_DB_LEVEL", "INFO").upper()
-    sa_level = getattr(logging, sa_level_name, logging.INFO)
+    # SQLAlchemy → db.log. At INFO the engine logs every statement and
+    # its parameters, so query logging is opt-in via LOG_DB_LEVEL.
+    sa_level_name = os.environ.get("LOG_DB_LEVEL", "WARNING").upper()
+    sa_level = getattr(logging, sa_level_name, logging.WARNING)
     sql_logger = logging.getLogger("sqlalchemy.engine")
     sql_logger.setLevel(sa_level)
     sql_logger.propagate = False

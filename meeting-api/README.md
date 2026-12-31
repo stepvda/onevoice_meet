@@ -90,7 +90,7 @@ Three rotating files under `/var/log/meet/`:
 | --- | --- | --- |
 | `app.log` | Application events via `log_event("kind", k=v)` | ~1–5 MB |
 | `requests.log` | One line per HTTP request | ~10–50 MB |
-| `db.log` | SQLAlchemy noise | ~10 MB |
+| `db.log` | SQLAlchemy warnings and errors (`LOG_DB_LEVEL=INFO` logs every statement: hundreds of MB) | under 1 MB |
 
 Daily rotation, gzip on rotation, 180-day retention. Bind-mounted from the host so they survive container restarts.
 
