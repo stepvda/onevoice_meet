@@ -8,10 +8,16 @@
   running); one success → "up" again.
 * Repetition guard: large-v3-turbo can fall into loops ("I'm going to say"
   × 40). Such text is discarded and the tier-1 text kept.
+* ``priority="interim"`` (the AI assistant's live text): one at a time for
+  the whole agent, outside the 2-in-flight limit so it never delays a line.
+  meetpp-speech ≥ 1.2 runs it only on free capacity (503 at once otherwise);
+  an older service gets a normal request, and only while nothing else from
+  this agent is in flight.
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 import time
@@ -116,10 +122,17 @@ class Tier2Client:
         self.last_health: dict | None = None
         self.last_error: str | None = None
         self._task: asyncio.Task | None = None
+        self.inflight = 0  # transcriptions in flight, interim ones included
+        self._interim_busy = False
 
     @property
     def up(self) -> bool:
         return self.state == "up"
+
+    @property
+    def serves_interim(self) -> bool:
+        """meetpp-speech knows priority=interim (its /health reports it)."""
+        return "interim" in (self.last_health or {})
 
     # ── health ──
     async def check_health(self) -> bool:
@@ -184,9 +197,18 @@ class Tier2Client:
     ) -> dict:
         """Returns the service JSON ``{text, avg_logprob, duration_s, rtf,
         model, repetition}``. ``timeout`` covers queueing for a slot too."""
+        interim = priority == "interim"
+        if interim:
+            # A live guess never waits: busy now means skip this one.
+            if self._interim_busy or (not self.serves_interim and self.inflight > 0):
+                raise Tier2Busy(0.0)
+            self._interim_busy = True
+            if not self.serves_interim:
+                priority = None
+        gate = contextlib.nullcontext() if interim else self._sem
 
         async def _call() -> dict:
-            async with self._sem:  # sign at send time: waiting for a slot must not age the timestamp
+            async with gate:  # sign at send time: waiting for a slot must not age the timestamp
                 request = self.client.build_request(
                     "POST",
                     f"{self.base_url}/transcribe",
@@ -215,12 +237,17 @@ class Tier2Client:
                 raise Tier2Error("malformed response")
             return data
 
+        self.inflight += 1
         try:
             return await asyncio.wait_for(_call(), timeout)
         except asyncio.TimeoutError as exc:
             raise Tier2Error(f"budget {timeout:.0f}s exceeded") from exc
         except httpx.HTTPError as exc:
             raise Tier2Error(f"{type(exc).__name__}: {exc}") from exc
+        finally:
+            self.inflight -= 1
+            if interim:
+                self._interim_busy = False
 
     async def tts(self, text: str, voice: str, timeout: float = 30.0, fmt: str = "ogg") -> tuple[bytes, str]:
         """Returns (audio bytes, content type): audio/ogg, or audio/wav when

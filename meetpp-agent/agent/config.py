@@ -62,5 +62,8 @@ ASSISTANT_LANGUAGE = os.environ.get("ASSISTANT_STT_LANGUAGE", "en").strip().lowe
 ASSISTANT_SPECULATE = os.environ.get("ASSISTANT_SPECULATE", "1").strip().lower() not in ("0", "false", "no", "off")
 ASSISTANT_ACK_PHRASE = os.environ.get("ASSISTANT_ACK_PHRASE", "One moment.|Let me see.").strip()
 ASSISTANT_TOOL_PHRASE = os.environ.get("ASSISTANT_TOOL_PHRASE", "Let me look that up.").strip()
+# Live text and the orb's state over the data channel (words appear while a
+# person still speaks; needs tier 2).
+ASSISTANT_LIVE_TEXT = os.environ.get("ASSISTANT_LIVE_TEXT", "1").strip().lower() not in ("0", "false", "no", "off")
 
 SILERO_VAD_MODEL = os.environ.get("SILERO_VAD_MODEL", str(PACKAGE_ROOT / "models" / "silero_vad.onnx"))

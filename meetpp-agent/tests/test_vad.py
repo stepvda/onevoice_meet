@@ -311,3 +311,21 @@ def test_real_silero_ignores_silence_and_low_noise(silero_path):
     audio = np.concatenate([silence(32000), 0.003 * rng.standard_normal(64000).astype(np.float32)])
     seg = UtteranceSegmenter(provider.new_stream())
     assert feed(seg, audio) == [] and seg.flush() is None
+
+
+def test_progress_hook_reports_the_growing_utterance():
+    reports = []
+    seg = UtteranceSegmenter(EnergyGateVAD(), progress_ms=640, on_progress=reports.append)
+    a = np.concatenate([silence(20 * F), tone(80 * F), silence(40 * F)])
+    utts = feed(seg, a)
+    assert len(utts) == 1 and len(reports) >= 3
+    u = utts[0]
+    assert all(r.start_sample == u.start_sample for r in reports)
+    lens = [len(r.audio) for r in reports]
+    assert lens == sorted(lens) and all(b - a >= 640 * 16 for a, b in zip(lens, lens[1:]))
+    # the audio so far is the start of the utterance's audio
+    assert np.array_equal(reports[0].audio, u.audio[: len(reports[0].audio)])
+    assert reports[0].speech_ms >= 640
+    # off by default: Meet++ is unchanged
+    seg2 = UtteranceSegmenter(EnergyGateVAD())
+    assert len(feed(seg2, a)) == 1 and seg2.on_progress is None

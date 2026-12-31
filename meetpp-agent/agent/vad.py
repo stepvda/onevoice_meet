@@ -28,6 +28,10 @@ Optional, for the AI assistant (both off by default, so Meet++ is unchanged):
   end     ``set_end_silence(ms)`` replaces the 800 ms for the open utterance
           only: shorter to close a finished turn early, longer to wait for
           the rest of a sentence; 0 closes it at the next frame
+  progress ``on_progress`` is called each time the open utterance has grown
+          by ``progress_ms`` (the first time once it holds that much speech),
+          with its audio so far: the assistant shows what is being said
+          before the speaker stops (live text)
 """
 from __future__ import annotations
 
@@ -247,6 +251,15 @@ class Pause:
 
 
 @dataclass
+class Progress:
+    """The open utterance while it grows (``on_progress``)."""
+
+    audio: np.ndarray  # utterance audio so far
+    start_sample: int  # absolute stream index of audio[0] (the utterance's start)
+    speech_ms: int
+
+
+@dataclass
 class Utterance:
     audio: np.ndarray  # float32 mono 16 kHz
     start_sample: int  # absolute stream index of audio[0]
@@ -280,6 +293,8 @@ class UtteranceSegmenter:
         cut_search_s: float = CUT_SEARCH_S,
         pause_ms: int = 0,
         on_pause=None,
+        progress_ms: int = 0,
+        on_progress=None,
     ) -> None:
         self.vad = vad
         self.start_prob = start_prob
@@ -295,6 +310,8 @@ class UtteranceSegmenter:
         self.cut_search = int(cut_search_s * SAMPLE_RATE)
         self.pause_samples = _ms(pause_ms) if pause_ms else 0
         self.on_pause = on_pause
+        self.progress_samples = _ms(progress_ms) if progress_ms else 0
+        self.on_progress = on_progress
         self.short_discarded = 0
         self.last_prob = 0.0
         self._pending = np.zeros(0, dtype=np.float32)
@@ -370,6 +387,7 @@ class UtteranceSegmenter:
         self._onset = 0
         self._silence_start: int | None = None
         self._paused_at: int | None = None  # silence start the pause hook already reported
+        self._progress_at = 0  # buffer length at the last progress report
         self._end_override: tuple[int, int] | None = None  # (silence start, samples)
 
     def _push_frame(self, frame: np.ndarray) -> list[Utterance]:
@@ -419,7 +437,20 @@ class UtteranceSegmenter:
         out = []
         while len(self._buf) >= self.max_samples:
             out.append(self._cut())
+        if (self.on_progress is not None and self.progress_samples
+                and len(self._buf) - self._progress_at >= self.progress_samples
+                and self._total - self._onset >= self.progress_samples):
+            self._progress_at = len(self._buf)
+            self._report_progress()
         return out
+
+    def _report_progress(self) -> None:
+        audio = self._buf.view().copy()
+        speech = int((self._total - self._onset) * 1000 / SAMPLE_RATE)
+        try:
+            self.on_progress(Progress(audio=audio, start_sample=self._buf_start, speech_ms=max(0, speech)))
+        except Exception:  # noqa: BLE001 — a hook never breaks segmentation
+            log.exception("on_progress hook failed")
 
     def _report_pause(self) -> None:
         end = min(self._silence_start + self.post, self._buf_start + len(self._buf))
@@ -467,6 +498,7 @@ class UtteranceSegmenter:
         self._buf.drop_front(cut)
         self._buf_start = start + cut
         self._onset = self._buf_start
+        self._progress_at = 0
         return Utterance(
             audio=audio,
             start_sample=start,

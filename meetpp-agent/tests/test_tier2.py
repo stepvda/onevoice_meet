@@ -200,3 +200,52 @@ async def test_tts_wav_fallback_is_transcoded_to_ogg(tmp_path):
     out = await TTSCache(tmp_path, t2).get("Hello there", "am_michael")
     data = open(out["path"], "rb").read()
     assert data[:4] == b"OggS" and b"OpusHead" in data[:100]
+
+
+async def test_interim_is_one_at_a_time_outside_the_limit_and_never_waits():
+    """The assistant's live text: priority=interim on a service that knows it, one at a time for
+    the whole agent, not counted against the 2 in flight, refused at once when one runs."""
+    seen: list[httpx.Request] = []
+    gate = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        await gate.wait()
+        return httpx.Response(200, json={"text": "so far", "repetition": False})
+
+    t2 = Tier2Client("http://mac", SPEECH_SECRET, httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    t2.last_health = {"ok": True, "interim": 0}
+    finals = [asyncio.create_task(t2.transcribe(b"a", "", timeout=5)) for _ in range(2)]
+    live = asyncio.create_task(t2.transcribe(b"b", "", timeout=5, priority="interim"))
+    await asyncio.sleep(0.02)
+    assert len(seen) == 3  # the live guess did not wait behind the two lines
+    with pytest.raises(Tier2Busy):
+        await t2.transcribe(b"c", "", timeout=5, priority="interim")  # one at a time
+    gate.set()
+    assert (await live)["text"] == "so far"
+    assert [r["text"] for r in await asyncio.gather(*finals)] == ["so far", "so far"]
+    assert [r.url.params.get("priority") for r in seen] == [None, None, "interim"]
+    assert t2.inflight == 0
+
+
+async def test_interim_on_an_older_service_waits_for_an_idle_agent():
+    """meetpp-speech before 1.2 has no interim priority: a normal request, and only while nothing
+    else from this agent is in flight."""
+    seen: list[httpx.Request] = []
+    gate = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        await gate.wait()
+        return httpx.Response(200, json={"text": "ok", "repetition": False})
+
+    t2 = Tier2Client("http://mac", SPEECH_SECRET, httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    t2.last_health = {"ok": True, "busy": 0}
+    line = asyncio.create_task(t2.transcribe(b"a", "", timeout=5))
+    await asyncio.sleep(0.01)
+    with pytest.raises(Tier2Busy):
+        await t2.transcribe(b"b", "", timeout=5, priority="interim")
+    gate.set()
+    await line
+    assert (await t2.transcribe(b"c", "", timeout=5, priority="interim"))["text"] == "ok"
+    assert "priority" not in seen[-1].url.params

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import time
 import wave
 
@@ -311,8 +312,10 @@ async def test_answer_is_spoken_and_reported():
     assert spoken == "The budget is approved. Maria sends the minutes."
     # No audio from the fake speaker: reported as "unavailable", not silently.
     assert ("POST", "/answers/555/speech", {"state": "unavailable"}) in api.calls
-    # The asker may follow up without the name.
-    assert s._follow["identity"] == "user-1"
+    # It asked nothing: what the asker says next needs the name (2026-12-31).
+    assert s._follow is None
+    s._consider("user-1", "Ann", "They're useful.", 8, 0.0)
+    assert s._questions.empty()
 
 
 async def test_barge_in_interrupts_for_everyone_and_reports_it():
@@ -324,7 +327,8 @@ async def test_barge_in_interrupts_for_everyone_and_reports_it():
     await asyncio.sleep(0)
     assert sp.interrupted == 1 and s._current["interrupted"] is True
     assert ("POST", "/answers/555/speech", {"state": "interrupted"}) in api.calls
-    assert s._follow["identity"] == "user-2" and s.interruptions == 1
+    # Talking over it is not talking to it: no window without the name.
+    assert s._follow is None and s.interruptions == 1
 
 
 class Seg:
@@ -590,3 +594,237 @@ def test_corrections_give_way_to_questions_and_wait_30_s():
     assert not s._may_correct()  # a question waits
     s._questions.get_nowait()
     assert s._may_correct()
+
+
+# ─── addressing: only a reply to its own question goes without the name ──
+
+
+@pytest.mark.parametrize("answer, asks", [
+    ("Your newest article is on games. Would you like me to open it for you?", True),
+    ("Which report do you mean, the 2025 one or the 2026 one?", True),
+    ("Go ahead and tell me about your beautiful day.", False),
+    ("What topic would you like to talk about next?", False),
+    ("Want to keep going, or shall we talk about something else?", False),
+    ("Is there something else you'd like me to help with?", False),
+    ("Anything else?", False),
+    ("Do you have any other questions?", False),
+    ("", False),
+])
+def test_asks_back_tells_a_question_from_a_closing_offer(answer, asks):
+    assert sessmod.asks_back(answer) is asks
+
+
+async def test_a_reply_to_its_own_question_needs_no_name_for_a_short_while():
+    api, sp = FakeApi(), FakeSpeaker()
+    api.answer = ["Your newest article is on games.", " Would you like me to open it for you?"]
+    s = _session(api, sp)
+    await s._answer(Question("user-1", "Ann", "show me the last article", "voice", line_id=7))
+    assert s._follow["identity"] == "user-1" and s._follow["replies"] is True
+    s._consider("user-1", "Ann", "Yes.", 8, 0.0)  # "yes" is an answer here
+    assert s._questions.get_nowait().text == "Yes."
+    # once: the window closed with that reply
+    s._consider("user-1", "Ann", "And the one before?", 9, 0.0)
+    assert s._questions.empty()
+
+
+async def test_the_reply_window_is_short_and_for_the_person_asked():
+    now = [100.0]
+    api = FakeApi()
+    api.answer = ["Would you like me to open it?"]
+    s = _session(api)
+    s._clock = lambda: now[0]
+    await s._answer(Question("user-1", "Ann", "show me the last article", "voice"))
+    now[0] += sessmod.REPLY_WINDOW_S + 0.5
+    s._consider("user-1", "Ann", "Yes please.", 8, 0.0)
+    assert s._questions.empty()
+    # somebody else in the window: not a reply, and the window closes
+    await s._answer(Question("user-1", "Ann", "show me the last article", "voice"))
+    s._consider("user-2", "Bob", "Yes, open it.", 9, 0.0)
+    s._consider("user-1", "Ann", "Yes.", 10, 0.0)
+    assert s._questions.empty() and s._follow is None
+
+
+async def test_name_with_yes_answers_its_question_but_not_out_of_the_blue():
+    api = FakeApi()
+    api.answer = ["Would you like me to open it for you?"]
+    s = _session(api)
+    s._consider("user-1", "Ann", "Chatbot, yes.", 1, 0.0)
+    assert s._questions.empty()  # it asked nothing: "yes" is not a question
+    await s._answer(Question("user-1", "Ann", "show me the last article", "voice"))
+    s._follow = None  # the window passed; the name still answers its question
+    s._consider("user-1", "Ann", "Chatbot, yes.", 2, 0.0)
+    assert s._questions.get_nowait().text == "yes."
+    s._consider("user-2", "Bob", "Chatbot, yes.", 3, 0.0)  # it asked Ann, not Bob
+    assert s._questions.empty()
+
+
+async def test_the_first_meeting_of_2026_12_31_gets_one_answer_per_name():
+    """The transcript that showed the 30 s window: only the named questions are answered."""
+    api = FakeApi()
+    s = _session(api)
+    said = [
+        ("Hey Chatbot, can you give me the last knowledge?", True),
+        ("They're useful.", False),
+        ("Can you just transcribe what I'm saying here right now? I would like to talk about a beautiful day.", False),
+        ("A day where the sun keeps shining and the trees are green.", False),
+        ("What is the weather forecast for Brussels?", False),
+        ("Hey Chatbot, can you tell me at which frequencies Wi-Fi 7 operates?", True),
+        ("If I just sing a song, can you sing along? Hello, hello, hello, hello.", False),
+        ("You're funny.", False),
+    ]
+    answered = []
+    for i, (text, named) in enumerate(said):
+        s._consider("user-1", "Stephane", text, 100 + i, 0.0)
+        while not s._questions.empty():
+            q = s._questions.get_nowait()
+            answered.append(q.text)
+            await s._answer(q)
+    assert len(answered) == 2 and all("Chatbot" not in a for a in answered)
+    assert answered[1].startswith("can you tell me at which frequencies")
+
+
+# ─── live text and the orb's state (data channel) ────────────────────────
+
+
+class FakeLocal:
+    def __init__(self):
+        self.sent: list[tuple[dict, list, str]] = []
+
+    async def publish_data(self, payload, *, reliable=True, destination_identities=(), topic=""):
+        self.sent.append((json.loads(payload), list(destination_identities), topic))
+
+
+class FakeRoom:
+    def __init__(self):
+        self.local_participant = FakeLocal()
+
+
+class FakeTier2:
+    up = True
+
+    def __init__(self, texts):
+        self.texts = list(texts)
+        self.calls: list[str | None] = []
+
+    async def transcribe(self, data, prompt, *, timeout, language="en", priority=None, **kw):
+        self.calls.append(priority)
+        await asyncio.sleep(0)
+        return {"text": self.texts.pop(0) if self.texts else "", "repetition": False}
+
+
+class LiveCons:
+    def __init__(self, identity="user-1", sid="TR1"):
+        self.identity, self.name, self.track_sid = identity, "Ann", sid
+        self.segmenter = None
+
+
+def _live_session(tier2, api=None):
+    s = _session(api or FakeApi())
+    s.services.tier2 = tier2
+    s._room, s.connected = FakeRoom(), True
+    s.participants = {"user-1": "Ann", "user-2": "Bob"}
+    return s
+
+
+async def _drain(s, n=20):
+    for _ in range(n):
+        await asyncio.sleep(0)
+    while not s._outbox.empty():
+        payload = s._outbox.get_nowait()
+        await s._room.local_participant.publish_data(payload, topic=sessmod.LIVE_TOPIC,
+                                                     destination_identities=sorted(s.participants))
+
+
+async def test_live_text_while_speaking_then_the_final_line_replaces_it(monkeypatch):
+    from agent.vad import Progress, Utterance
+
+    monkeypatch.setattr(sessmod, "encode_opus", lambda a: b"ogg")
+    tier2 = FakeTier2(["Chatbot what is", "Chatbot what is the budget"])
+    api = FakeApi()
+    s = _live_session(tier2, api)
+    c = LiveCons()
+    s._on_progress(c, Progress(audio=np.zeros(16000, np.float32), start_sample=4800, speech_ms=700))
+    s._on_progress(c, Progress(audio=np.zeros(24000, np.float32), start_sample=4800, speech_ms=1400))  # waits
+    await _drain(s)
+    sent = s._room.local_participant.sent
+    partials = [m for m, _d, _t in sent if m["type"] == "partial"]
+    assert [p["text"] for p in partials] == ["Chatbot what is", "Chatbot what is the budget"]
+    assert all(p["identity"] == "user-1" and p["name"] == "Ann" and p["v"] == 1 for p in partials)
+    assert {p["uid"] for p in partials} == {partials[0]["uid"]} and [p["seq"] for p in partials] == [1, 2]
+    assert tier2.calls == ["interim", "interim"]
+    # only the meeting's people, on the live topic
+    assert all(d == ["user-1", "user-2"] and t == sessmod.LIVE_TOPIC for _m, d, t in sent)
+    # the utterance closes: its line is posted under the same id, and the live text gives way to it
+    tier2.texts = ["Chatbot, what is the budget?"]
+    utt = Utterance(audio=np.zeros(32000, np.float32), start_sample=4800, end_sample=36800, speech_ms=1800)
+    s._on_utterance(c, utt, 0.0, 2.0)
+    await _drain(s, 40)
+    line = [b for m, p, b in api.calls if p == "/lines"][0]
+    assert line["utt_id"] == partials[0]["uid"]
+    finals = [m for m, _d, _t in sent if m["type"] == "final"]
+    assert finals == [{"v": 1, "type": "final", "uid": partials[0]["uid"], "line_id": 101}]
+
+
+async def test_live_text_is_dropped_when_nothing_is_kept_and_never_from_tier_1(monkeypatch):
+    from agent.vad import Progress, Utterance
+
+    monkeypatch.setattr(sessmod, "encode_opus", lambda a: b"ogg")
+    s = _live_session(FakeTier2(["Good morning everyone"]))
+    c = LiveCons()
+    s._on_progress(c, Progress(audio=np.zeros(16000, np.float32), start_sample=0, speech_ms=700))
+    await _drain(s)
+    uid = s._room.local_participant.sent[-1][0]["uid"]
+    s.services.tier2.texts = [""]  # the final recognition hears nothing
+    s._on_utterance(c, Utterance(audio=np.zeros(16000, np.float32), start_sample=0, end_sample=16000, speech_ms=700),
+                    0.0, 1.0)
+    await _drain(s, 40)
+    assert s._room.local_participant.sent[-1][0] == {"v": 1, "type": "final", "uid": uid, "line_id": None}
+    # tier 2 down: no live text at all (tier 1 is too slow on turn)
+    s2 = _live_session(FakeTier2(["hello there"]))
+    s2.services.tier2.up = False
+    s2._on_progress(c, Progress(audio=np.zeros(16000, np.float32), start_sample=0, speech_ms=700))
+    await _drain(s2)
+    assert s2._room.local_participant.sent == []
+
+
+async def test_live_text_skips_its_own_voice(monkeypatch):
+    from agent.vad import Progress
+
+    monkeypatch.setattr(sessmod, "encode_opus", lambda a: b"ogg")
+    sp = FakeSpeaker()
+    sp.said.append((1, "The budget is approved and Maria sends the minutes."))
+    s = _live_session(FakeTier2(["The budget is approved and Maria sends"]))
+    s.speaker = sp
+    s._on_progress(LiveCons(), Progress(audio=np.zeros(16000, np.float32), start_sample=0, speech_ms=700))
+    await _drain(s)
+    assert s._room.local_participant.sent == []
+
+
+def test_orb_state_follows_what_the_assistant_does():
+    sp = FakeSpeaker()
+    s = _session(speaker=sp)
+    assert s._orb_state() == ("idle", None)
+    s._recognising = 1
+    assert s._orb_state() == ("transcribing", None)
+    s.consumers = {"TR1": Cons("user-2", True)}
+    assert s._orb_state() == ("listening", "user-2")
+    s._questions.put_nowait(Question("user-1", "Ann", "what is the budget?", "voice"))
+    assert s._orb_state() == ("thinking", None)
+    sp._busy = True
+    assert s._orb_state() == ("speaking", None)
+
+
+async def test_state_is_sent_on_change_and_as_a_heartbeat(monkeypatch):
+    monkeypatch.setattr(sessmod, "STATE_TICK_S", 0.001)
+    monkeypatch.setattr(sessmod, "STATE_HEARTBEAT_S", 3600)
+    s = _live_session(FakeTier2([]))
+    task = asyncio.create_task(s._state_loop())
+    await asyncio.sleep(0.02)
+    s._recognising = 1
+    await asyncio.sleep(0.02)
+    s._recognising = 0
+    await asyncio.sleep(0.02)
+    task.cancel()
+    await _drain(s)
+    states = [m["state"] for m, _d, _t in s._room.local_participant.sent if m["type"] == "state"]
+    assert states == ["idle", "transcribing", "idle"]

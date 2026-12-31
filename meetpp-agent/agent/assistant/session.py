@@ -9,12 +9,20 @@
   tier 2) first, by the local small model when tier 2 is busy or down, and
   posted as a transcript line under the speaker's name.
 * Addressed (LIS-2..4, LIS-6): the wake name at the start or end of an
-  utterance; then, for FOLLOW_UP_S, the same person without the name as long
-  as nobody else talks (cross-talk closes the window). Typed questions come
+  utterance. Without the name only a reply to a question it just asked that
+  person ("Would you like me to open it?" — not "Anything else?"), within
+  REPLY_WINDOW_S of the end of its speech and while nobody else talks, or
+  the words after the name alone ("Chatbot?" → "Yes?"). Typed questions come
   from meeting-api. The name with nothing after it, or with a pointer back
   ("there was a question for you"), takes the same person's earlier words of
   the last minute as the question; a question that stops on "the", "and"…
   waits MERGE_WAIT_S for the rest of the sentence.
+* Live (docs/AI_ASSISTANT.md §Live): while a person speaks, their words so
+  far are recognised every LIVE_EVERY_MS (tier 2 interim priority: only on
+  free capacity, never queued) and sent to the meeting's people over the data
+  channel (topic LIVE_TOPIC), then replaced by the final line. The same
+  channel carries the assistant's state for the orb: listening, transcribing,
+  thinking, speaking or idle.
 * End of turn and speculation (docs/AI_ASSISTANT_LATENCY.md, phase 2): at a
   PAUSE_MS pause, Smart Turn (turn.py) reads the utterance. Finished closes it
   at SHORT_END_MS of silence, unfinished waits LONG_END_MS for the rest. A
@@ -66,9 +74,13 @@ from .speech import SentenceChunker, Speaker, wav_to_pcm
 
 log = logging.getLogger("meetpp.assistant")
 
-# The person who asked last may go on without the name for this long, as
-# long as nobody else talks (C2: 10 s was too short).
-FOLLOW_UP_S = 30.0
+# Without the name: a reply to a question the assistant just asked the same
+# person, within this long of the end of its speech, while nobody else talks.
+# (2026-12-31: a 30 s window after every answer, renewed by each answer, made
+# it answer everything said near it.)
+REPLY_WINDOW_S = 10.0
+# "Chatbot, yes." still answers the question it asked this long ago.
+ASKED_BACK_S = 120.0
 PAUSE_MS = 300
 SHORT_END_MS = 500
 LONG_END_MS = 2000
@@ -101,7 +113,23 @@ NOT_A_QUESTION = {
     "thank you very much", "ok", "okay", "ok thanks", "okay thanks", "never mind", "nevermind", "cancel",
     "that's all", "that is all", "got it", "great", "perfect", "fine", "no", "yes", "sorry",
 }
+# Replies to its own question: these are answers, not "nothing to answer".
+YES_NO = frozenset({
+    "yes", "no", "yes please", "no thanks", "no thank you", "sure", "ok", "okay", "please", "please do",
+    "go ahead", "do it", "yeah", "yep", "nope", "not now", "yes do it", "ok go ahead", "okay go ahead",
+})
+# The last sentence of an answer that only offers more help: no reply expected.
+_CLOSING_OFFER = re.compile(
+    r"\b(?:anything|something) else\b|\belse (?:i|you|we) (?:can|could|would|should)\b|\bhelp (?:you )?with\b"
+    r"|\btalk about\b|\bkeep going\b|\bany (?:other |more )?questions\b|\bmove on\b",
+    re.IGNORECASE,
+)
 TIER2_BUDGET_S = 4.0
+LIVE_TOPIC = "meet-assistant-live"
+LIVE_EVERY_MS = 700
+LIVE_BUDGET_S = 2.0
+STATE_TICK_S = 0.1
+STATE_HEARTBEAT_S = 5.0
 AUDIO_KEEP_S = 180.0
 CONTEXT_REFRESH_S = 60.0
 BARGE_POLL_S = 0.03
@@ -118,6 +146,16 @@ def ends_open(text: str) -> bool:
         return True
     toks = wake.tokens(t)
     return bool(toks) and toks[-1] in CONTINUATION
+
+
+def asks_back(answer: str) -> bool:
+    """The answer ends on a question for the asker ("Would you like me to
+    open it?"), not on a closing offer ("Anything else I can help with?")."""
+    t = (answer or "").strip()
+    if not t.endswith("?"):
+        return False
+    last = re.split(r"(?<=[.!?])\s+", t)[-1]
+    return not _CLOSING_OFFER.search(last)
 
 
 def points_back(text: str) -> bool:
@@ -248,6 +286,7 @@ class AssistantSession:
         speculate: bool = config.ASSISTANT_SPECULATE,
         ack_phrase: str = config.ASSISTANT_ACK_PHRASE,
         tool_phrase: str = config.ASSISTANT_TOOL_PHRASE,
+        live_text: bool = config.ASSISTANT_LIVE_TEXT,
     ) -> None:
         self.aid = aid
         self.room_name = room
@@ -277,7 +316,8 @@ class AssistantSession:
         self._questions: asyncio.Queue[Question] = asyncio.Queue()
         self._answer_task: asyncio.Task | None = None
         self._current: dict | None = None  # {"message_id", "question", "first_audio", "interrupted"}
-        self._follow: dict | None = None  # {"identity", "until"}
+        self._follow: dict | None = None  # {"identity", "until", "opened", "replies"}
+        self._asked: dict | None = None  # {"identity", "at"}: its last answer asked them something
         self._last_human: tuple[str, float] | None = None
         self._line_order: asyncio.Lock = asyncio.Lock()
         self._lines: deque[dict] = deque(maxlen=400)  # {"id", "identity", "text", "t_end", "audio", "at"}
@@ -294,6 +334,11 @@ class AssistantSession:
         self._spec_stt: dict[str, dict] = {}  # track sid → recognition started at a pause
         self._pending: dict | None = None  # a half sentence waiting for the rest
         self._answered_upto = float("-inf")  # lines before this were asked already
+        self.live_text = live_text
+        self._live: dict[str, dict] = {}  # track sid → the open utterance's live text
+        self._recognising = 0
+        self._outbox: asyncio.Queue[bytes] = asyncio.Queue()
+        self.live_sent = 0
         # metrics
         self.lines_posted = 0
         self.answers = 0
@@ -322,6 +367,8 @@ class AssistantSession:
         self._spawn(self._barge_loop())
         self._spawn(self._context_loop())
         self._spawn(self._prepare_fillers())
+        self._spawn(self._outbox_loop())
+        self._spawn(self._state_loop())
         log.info("ASSISTANT join aid=%s room=%s identity=%s tts=%s/%s", self.aid, self.room_name, self.identity, self.tts_engine, self.tts_voice)
 
     async def close(self) -> None:
@@ -377,6 +424,7 @@ class AssistantSession:
             "speech_end_to_speech_ms_p50": p50(self.speech_end_to_speech_ms),
             "speculative": self.speculative,
             "speculative_used": self.speculative_used,
+            "live_sent": self.live_sent,
             "smart_turn_ms_p50": p50(getattr(self.services.turn, "ms", None) or []),
             "failed": self.failed,
         }
@@ -490,12 +538,17 @@ class AssistantSession:
             # no pause hook (and no speculation), the 800 ms decides.
             pause_ms=PAUSE_MS if self.services.turn is not None else 0,
             on_pause=self._on_pause,
+            progress_ms=LIVE_EVERY_MS if self.live_text else 0,
+            on_progress=self._on_progress,
         )
         self.consumers[pub.sid] = c
         c.start()
 
     def _stop_consumer(self, track_sid: str) -> None:
         self._spec_stt.pop(track_sid, None)
+        st = self._live.pop(track_sid, None)
+        if st is not None and st["seq"]:
+            self._publish({"type": "final", "uid": st["uid"], "line_id": None})
         c = self.consumers.pop(track_sid, None)
         if c is not None:
             self._spawn(c.stop(flush=True))
@@ -528,9 +581,9 @@ class AssistantSession:
         if cur is not None and not cur.get("interrupted"):
             cur["interrupted"] = True
             self._spawn(self._speech_state(cur, "interrupted"))
-        # LIS-6: the person who interrupted may go on without the name.
-        if by:
-            self._follow = {"identity": by, "until": self._clock() + FOLLOW_UP_S}
+        # Talking over it is not talking to it (people talk to each other):
+        # no window without the name.
+        self._follow = None
         log.info("ASSISTANT aid=%s interrupted by %s", self.aid, by)
 
     # ── utterances → recognition → line ───────────────────────────────────
@@ -538,6 +591,12 @@ class AssistantSession:
         if self.closed:
             return
         uid = uuid.uuid4().hex
+        live = self._live.pop(c.track_sid, None)
+        shown = False
+        if live is not None and live["start"] == getattr(utt, "start_sample", None):
+            uid, shown = live["uid"], live["seq"] > 0
+        elif live is not None and live["seq"]:
+            self._publish({"type": "final", "uid": live["uid"], "line_id": None})
         done_at = self._clock()
         # When the speech ended: the closing silence's start, in the
         # monotonic clock (bounded: a test or a clock jump gives nonsense).
@@ -554,10 +613,21 @@ class AssistantSession:
                 and rec["n"] == len(utt.audio)):
             early = rec["task"]
         self._spawn(self._recognise(c.identity, c.name, utt.audio, t_start, t_end, uid, done_at,
-                                    speech_end=speech_end, early=early))
+                                    speech_end=speech_end, early=early, shown=shown))
 
     async def _recognise(self, identity: str, name: str, audio: np.ndarray, t_start: float, t_end: float, uid: str,
-                         done_at: float, speech_end: float | None = None, early: asyncio.Future | None = None) -> None:
+                         done_at: float, speech_end: float | None = None, early: asyncio.Future | None = None,
+                         shown: bool = False) -> None:
+        self._recognising += 1
+        line_id = None
+        try:
+            line_id = await self._recognise_line(identity, name, audio, t_start, t_end, uid, done_at, speech_end, early)
+        finally:
+            self._recognising -= 1
+            if shown:  # its live text gives way to the line (or goes: nothing was said)
+                self._publish({"type": "final", "uid": uid, "line_id": line_id})
+
+    async def _recognise_line(self, identity, name, audio, t_start, t_end, uid, done_at, speech_end, early) -> int | None:
         text = stt = ""
         if early is not None:
             try:
@@ -568,12 +638,12 @@ class AssistantSession:
             text, stt = await self._transcribe(identity, name, audio, t_start, t_end, uid)
         stt_ms = max(0, int((self._clock() - done_at) * 1000))
         if not text:
-            return
+            return None
         if blocklist_match(text):
-            return
+            return None
         if wake.is_echo(text, self.speaker.recent_texts()):
             self.echo_dropped += 1
-            return
+            return None
         async with self._line_order:
             try:
                 res = await self.api.call(
@@ -582,7 +652,7 @@ class AssistantSession:
                      "stt": stt, "utt_id": uid, "lang": self.services.language, "at": t_start},
                 )
             except SessionGone:
-                return
+                return None
         line_id = (res or {}).get("id")
         self.lines_posted += 1
         self._transcript = tail_text(f"{self._transcript} {text}", 1000)
@@ -593,6 +663,7 @@ class AssistantSession:
         self._consider(identity, name, text, line_id, done_at, speech_end=speech_end, stt_ms=stt_ms)
         if line_id and self.correction and self._may_correct():
             self._spawn(self._correct(line_id))
+        return line_id if isinstance(line_id, int) else None
 
     def _may_correct(self) -> bool:
         """Not while a question waits or is answered, and at most every
@@ -646,6 +717,9 @@ class AssistantSession:
             return
         if not text or self._spec_stt.get(c.track_sid) is not rec:
             return  # already closed (its line uses this text) or replaced by a later pause
+        live = self._live_state(c, pause.start_sample)
+        if live is not None:
+            self._show_live(c, live, text)
         if ends_open(text):
             if self._still_paused(c, seg, pause):
                 seg.set_end_silence(LONG_END_MS, pause.silence_start)
@@ -654,20 +728,34 @@ class AssistantSession:
 
     def _would_address(self, identity: str, text: str) -> str | None:
         """The question in `text` if it were said now — no side effects."""
+        now = self._clock()
         m = wake.match_wake_name(text, self.wake_name)
         if m.matched:
             q = wake.strip_wake_name(text, m)
+            replies = self._was_asked(identity, now)
         else:
-            f, last = self._follow, self._last_human
-            if f is None or self._clock() > f["until"] or f["identity"] != identity:
+            if not self._in_window(identity, now, self._last_human):
                 return None
-            if last is not None and last[0] != identity and last[1] > f["until"] - FOLLOW_UP_S:
-                return None
-            q = text
+            q, replies = text, bool(self._follow.get("replies"))
         toks = wake.tokens(q)
-        if len(toks) < 2 or " ".join(toks) in NOT_A_QUESTION or ends_open(q) or points_back(q):
+        norm = " ".join(toks)
+        if replies and norm in YES_NO:
+            return q
+        if len(toks) < 2 or norm in NOT_A_QUESTION or ends_open(q) or points_back(q):
             return None
         return q
+
+    def _was_asked(self, identity: str, now: float) -> bool:
+        a = self._asked
+        return a is not None and a["identity"] == identity and now - a["at"] <= ASKED_BACK_S
+
+    def _in_window(self, identity: str, now: float, last: tuple[str, float] | None) -> bool:
+        """`identity` may speak to it without the name now (`last`: who spoke before)."""
+        f = self._follow
+        if f is None or now > f["until"] or f["identity"] != identity:
+            return False
+        opened = f.get("opened", f["until"] - REPLY_WINDOW_S)
+        return not (last is not None and last[0] != identity and last[1] >= opened)
 
     def _maybe_speculate(self, c: TrackConsumer, pause, text: str) -> None:
         if (self._spec is not None or self._current is not None or self._pending is not None
@@ -763,6 +851,113 @@ class AssistantSession:
             if ln.get("audio") is not None and now - ln["at"] > AUDIO_KEEP_S:
                 ln["audio"] = None
 
+    # ── live text and state (data channel) ────────────────────────────────
+    def _live_state(self, c: TrackConsumer, start_sample: int) -> dict | None:
+        """The live text of the utterance that starts at `start_sample` (new if needed)."""
+        if not self.live_text or self.closed:
+            return None
+        st = self._live.get(c.track_sid)
+        if st is None or st["start"] != start_sample:
+            if st is not None and st["seq"]:
+                self._publish({"type": "final", "uid": st["uid"], "line_id": None})
+            st = {"start": start_sample, "uid": uuid.uuid4().hex, "seq": 0, "text": "", "busy": False, "next": None}
+            self._live[c.track_sid] = st
+        return st
+
+    def _on_progress(self, c: TrackConsumer, prog) -> None:
+        tier2 = self.services.tier2
+        if tier2 is None or not tier2.up:
+            return  # tier 1 is too slow for live text on turn's CPUs
+        st = self._live_state(c, prog.start_sample)
+        if st is None:
+            return
+        if st["busy"]:
+            st["next"] = prog  # the newest audio goes next; older ones are dropped
+            return
+        st["busy"] = True
+        self._spawn(self._live_guess(c, st, prog))
+
+    async def _live_guess(self, c: TrackConsumer, st: dict, prog) -> None:
+        try:
+            while prog is not None:
+                text = await self._guess_text(prog.audio)
+                if self._live.get(c.track_sid) is not st:
+                    return  # the utterance closed: its line takes over
+                if text:
+                    self._show_live(c, st, text)
+                prog, st["next"] = st["next"], None
+        finally:
+            st["busy"] = False
+
+    async def _guess_text(self, audio: np.ndarray) -> str:
+        tier2 = self.services.tier2
+        if tier2 is None or not tier2.up:
+            return ""
+        try:
+            data = await asyncio.to_thread(encode_opus, audio)
+            prompt = build_tier2_prompt(self.glossary, tail_text(self._transcript, 300))
+            res = await tier2.transcribe(data, prompt, timeout=LIVE_BUDGET_S, language=self.services.language,
+                                         priority="interim")
+        except (Tier2Busy, Tier2Error):
+            return ""
+        text = (res.get("text") or "").strip()
+        if not text or degenerate_reason(text, len(audio) / 16000.0, bool(res.get("repetition"))):
+            return ""
+        return text
+
+    def _show_live(self, c: TrackConsumer, st: dict, text: str) -> None:
+        if text == st["text"] or blocklist_match(text) or wake.is_echo(text, self.speaker.recent_texts()):
+            return
+        st["text"] = text
+        st["seq"] += 1
+        self._publish({"type": "partial", "uid": st["uid"], "identity": c.identity, "name": c.name,
+                       "text": text, "seq": st["seq"]})
+
+    def _publish(self, msg: dict) -> None:
+        """To the meeting's people only (the chat's readers: no viewers, no
+        recorders), in order, over the room's data channel."""
+        if self.closed or not self.live_text:
+            return
+        self._outbox.put_nowait(json.dumps({"v": 1, **msg}, separators=(",", ":")).encode())
+
+    async def _outbox_loop(self) -> None:
+        while not self.closed:
+            payload = await self._outbox.get()
+            room, dest = self._room, sorted(self.participants)
+            if room is None or not self.connected or not dest:
+                continue
+            try:
+                await room.local_participant.publish_data(payload, reliable=True, topic=LIVE_TOPIC,
+                                                          destination_identities=dest)
+                self.live_sent += 1
+            except Exception as exc:  # noqa: BLE001 — live text is a nicety
+                log.debug("ASSISTANT aid=%s live send failed: %s", self.aid, exc)
+
+    def _orb_state(self) -> tuple[str, str | None]:
+        if self.speaker.busy:
+            return "speaking", None
+        if self._current is not None or self._pending is not None or not self._questions.empty():
+            return "thinking", None
+        who = self._talking_now()
+        if who is not None:
+            return "listening", who
+        if self._recognising:
+            return "transcribing", None
+        return "idle", None
+
+    async def _state_loop(self) -> None:
+        """The orb's state: on every change (checked every STATE_TICK_S), and
+        every STATE_HEARTBEAT_S for people who just came in."""
+        last, sent = None, float("-inf")
+        while not self.closed:
+            await asyncio.sleep(STATE_TICK_S)
+            if not self.connected:
+                continue
+            state, now = self._orb_state(), self._clock()
+            if state != last or now - sent >= STATE_HEARTBEAT_S:
+                self._publish({"type": "state", "state": state[0], "speaker": state[1]})
+                last, sent = state, now
+
     # ── being addressed ───────────────────────────────────────────────────
     def _consider(self, identity: str, name: str, text: str, line_id: int | None, done_at: float,
                   speech_end: float | None = None, stt_ms: int | None = None) -> None:
@@ -805,10 +1000,12 @@ class AssistantSession:
                     self._submit(Question(identity, name, earlier, "voice", **timing))
                     return
                 if empty:
-                    self._follow = {"identity": identity, "until": now + FOLLOW_UP_S}
+                    self._follow = {"identity": identity, "until": now + REPLY_WINDOW_S, "opened": now,
+                                    "replies": False}
                     self._spawn(self._say_short("Yes?"))
                     return
-            if " ".join(wake.tokens(q)) in NOT_A_QUESTION:
+            norm = " ".join(wake.tokens(q))
+            if norm in NOT_A_QUESTION and not (norm in YES_NO and self._was_asked(identity, now)):
                 self._follow = None
                 return
             self._follow = None
@@ -817,17 +1014,14 @@ class AssistantSession:
         f = self._follow
         last = self._last_human
         self._last_human = (identity, now)
-        if f is None or now > f["until"]:
+        if f is None:
             return
-        if identity != f["identity"]:
-            # LIS-6: somebody else talks — cross-talk, not a follow-up.
-            self._follow = None
-            return
-        if last is not None and last[0] != identity and last[1] > f["until"] - FOLLOW_UP_S:
-            self._follow = None
+        if not self._in_window(identity, now, last):
+            self._follow = None  # over, or somebody else talks (LIS-6: cross-talk, not a reply)
             return
         self._follow = None
-        if " ".join(wake.tokens(text)) in NOT_A_QUESTION:
+        norm = " ".join(wake.tokens(text))
+        if norm in NOT_A_QUESTION and not (f.get("replies") and norm in YES_NO):
             return
         self._submit(Question(identity, name, text, "voice", **timing))
 
@@ -908,7 +1102,7 @@ class AssistantSession:
         gen = self.speaker.new_generation()
         chunker = SentenceChunker()
         cur = {"message_id": None, "question": q, "first_audio": None, "interrupted": False, "gen": gen,
-               "said": False, "ack": False, "tool": False, "spec": q.spec is not None,
+               "said": False, "ack": False, "tool": False, "spec": q.spec is not None, "text": "",
                "t_ask": q.spec["t0"] if q.spec is not None else self._clock(), "t_text": None}
         self._current = cur
         self.answers += 1
@@ -919,6 +1113,7 @@ class AssistantSession:
                 if t == "start":
                     cur["message_id"] = ev.get("message_id")
                 elif t == "text" and not cur["interrupted"] and gen == self.speaker.gen:
+                    cur["text"] += ev.get("text", "")
                     if cur["t_text"] is None:
                         cur["t_text"] = self._clock()
                     for piece in chunker.push(" " + ev.get("text", "")):
@@ -944,8 +1139,15 @@ class AssistantSession:
             if self._current is cur:
                 self._current = None
             if not cur["interrupted"]:
-                # LIS-6: the asker may follow up without the name.
-                self._follow = {"identity": q.identity, "until": self._clock() + FOLLOW_UP_S}
+                # Only a question it asked them may be answered without the name.
+                now = self._clock()
+                if asks_back(cur["text"]):
+                    self._follow = {"identity": q.identity, "until": now + REPLY_WINDOW_S, "opened": now,
+                                    "replies": True}
+                    self._asked = {"identity": q.identity, "at": now}
+                else:
+                    self._follow = None
+                    self._asked = None
                 self._last_human = None
 
     async def _answer_events(self, q: Question, cur: dict):

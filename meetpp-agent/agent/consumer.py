@@ -16,7 +16,7 @@ from typing import AsyncIterator, Callable
 
 import numpy as np
 
-from .vad import SAMPLE_RATE, Pause, Utterance, UtteranceSegmenter
+from .vad import SAMPLE_RATE, Pause, Progress, Utterance, UtteranceSegmenter
 
 log = logging.getLogger("meetpp.agent")
 
@@ -92,6 +92,8 @@ class TrackConsumer:
         offload: Callable | None = None,
         pause_ms: int = 0,
         on_pause: Callable[["TrackConsumer", Pause, float], None] | None = None,
+        progress_ms: int = 0,
+        on_progress: Callable[["TrackConsumer", Progress], None] | None = None,
     ) -> None:
         self.track_sid = track_sid
         self.identity = identity
@@ -111,6 +113,9 @@ class TrackConsumer:
         # loop with the wall-clock time the silence began.
         self._pause_ms = pause_ms
         self._on_pause = on_pause
+        # The assistant's live text (vad.py "progress"): on the event loop too.
+        self._progress_ms = progress_ms
+        self._on_progress = on_progress
         self.alive = False
         self.restarts = 0
         self.started_at = clock()
@@ -222,7 +227,14 @@ class TrackConsumer:
             def hook(pause: Pause) -> None:
                 # Runs inside seg.process, possibly in the VAD thread.
                 loop.call_soon_threadsafe(self._pause, pause, sclock.wall(pause.silence_start))
-        seg = UtteranceSegmenter(self._vad_factory(), pause_ms=self._pause_ms if hook else 0, on_pause=hook)
+        progress = None
+        if self._on_progress is not None and self._progress_ms:
+            loop = asyncio.get_running_loop()
+
+            def progress(p: Progress) -> None:
+                loop.call_soon_threadsafe(self._progress, p)
+        seg = UtteranceSegmenter(self._vad_factory(), pause_ms=self._pause_ms if hook else 0, on_pause=hook,
+                                 progress_ms=self._progress_ms if progress else 0, on_progress=progress)
         prev, self.segmenter = self.segmenter, seg
         if prev is not None:
             # Leftover from a crashed run: keep the speech we already have.
@@ -281,6 +293,14 @@ class TrackConsumer:
             self._on_pause(self, pause, silence_wall)
         except Exception:  # noqa: BLE001
             log.exception("on_pause callback failed")
+
+    def _progress(self, p: Progress) -> None:
+        if self._on_progress is None or self._stopping:
+            return
+        try:
+            self._on_progress(self, p)
+        except Exception:  # noqa: BLE001
+            log.exception("on_progress callback failed")
 
     def _emit(self, utt: Utterance | None) -> None:
         if utt is None or not len(utt.audio):
