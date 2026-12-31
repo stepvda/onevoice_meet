@@ -128,7 +128,12 @@ def _meeting_context(db, sess: AssistantSession, m: Meeting, participants: list[
         "\"what I just asked\"), the question meant is the asker's last words in the transcript. "
         "When someone asks for a length (\"five minutes\", \"in detail\", \"a long summary\"), speak for that "
         "long — about 130 words a minute — instead of briefly. Never say that you will look something up "
-        "unless you do it in this answer.\n"
+        "unless you do it in this answer. "
+        "Stop when the answer is complete: do not end with a question or an offer of more help "
+        "(\"Would you like…?\", \"Anything else?\"); ask a question only when you cannot answer without "
+        "the person's choice. People say your name to talk to you, so most of what is said in the meeting "
+        "is not for you. You cannot open, play or show anything on people's screens: do not offer to; "
+        "when asked to open something, give its link in the answer.\n"
         f"Participants: {who}\n\nTRANSCRIPT SO FAR:\n" + ("\n".join(lines) if lines else "(nothing said yet)")
     )
 

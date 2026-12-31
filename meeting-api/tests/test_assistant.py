@@ -548,6 +548,7 @@ def test_only_the_first_answer_may_greet(api, env, meeting, monkeypatch):
     assert "a short hello is fine" in contexts[0] and "do not greet" not in contexts[0]
     assert "do not greet anyone" in contexts[1]
     assert "about 130 words a minute" in contexts[1] and "points back" in contexts[1]
+    assert "do not end with a question or an offer" in contexts[1] and "give its link" in contexts[1]
 
 
 def test_card_file_links_are_signed(api, env, meeting, monkeypatch):
