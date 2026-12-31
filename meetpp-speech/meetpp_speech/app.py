@@ -49,7 +49,13 @@ class SttGate:
     normal request waits and fewer than `max_parallel - background_reserve` (at
     least 1) transcriptions run, first come first served among themselves. They
     wait outside Meet's `queue_max_s` budget, at most `background_wait_s` each and
-    at most `background_queue_max` of them; beyond that they get Busy (503)."""
+    at most `background_queue_max` of them; beyond that they get Busy (503).
+
+    Interim requests (`priority=interim`, the AI assistant's live text while a
+    person still speaks) never wait at all: one starts only if it could start
+    right now under the background rule (no normal request waits, fewer than
+    `max_parallel - background_reserve` running), else Busy at once. A live
+    guess is worthless a second later, and must never delay a final line."""
 
     def __init__(self, max_parallel: int, queue_max_s: float, background_reserve: int = 1,
                  background_wait_s: float = 120.0, background_queue_max: int = 8):
@@ -64,6 +70,8 @@ class SttGate:
         self.bg_queue_max = background_queue_max
         self.bg_running = 0
         self.bg_waiting: deque[object] = deque()
+        self.interim_running = 0
+        self.interim_refused = 0
         self._changed = asyncio.Event()
 
     @asynccontextmanager
@@ -85,6 +93,22 @@ class SttGate:
             yield
         finally:
             self.running -= 1
+            self.sem.release()
+            self._changed.set()
+
+    @asynccontextmanager
+    async def interim_slot(self):
+        if self.waiting or self.running >= self.bg_limit:
+            self.interim_refused += 1
+            raise Busy()
+        await self.sem.acquire()  # a slot is free and nobody waits: does not suspend
+        self.running += 1
+        self.interim_running += 1
+        try:
+            yield
+        finally:
+            self.running -= 1
+            self.interim_running -= 1
             self.sem.release()
             self._changed.set()
 
@@ -279,6 +303,8 @@ def create_app(settings: Settings, transcriber: Any = None, synthesizer: Any = N
             "max_parallel": settings.max_parallel,
             "background": svc.gate.bg_running,
             "background_queue": len(svc.gate.bg_waiting),
+            "interim": svc.gate.interim_running,
+            "interim_refused": svc.gate.interim_refused,
             "rtf_p50": svc.rtf_p50(),
             "tts_busy": svc.tts_running,
             "warmup_s": svc.warmup_s,
@@ -299,11 +325,12 @@ def create_app(settings: Settings, transcriber: Any = None, synthesizer: Any = N
         language: str = Query("en", max_length=8),
         prompt: str | None = Query(None, max_length=8000),
         words: bool = Query(False),
-        priority: Literal["normal", "background"] = Query("normal"),
+        priority: Literal["normal", "background", "interim"] = Query("normal"),
     ) -> dict[str, Any]:
         """`words=1` (opt-in): word timings and segments as well (timings.py). `priority=background`:
-        wait for free capacity instead of taking the last slot (SttGate). Without either option the
-        request and its response are exactly Meet's."""
+        wait for free capacity instead of taking the last slot (SttGate). `priority=interim`: run
+        now on free capacity or get 503 at once (the assistant's live text). Without either option
+        the request and its response are exactly Meet's."""
         svc: Service = request.app.state.svc
         body = await authenticated_body(request, settings, settings.max_body_bytes, svc.replay)
         language = language.strip().lower() or "en"
@@ -332,9 +359,12 @@ def create_app(settings: Settings, transcriber: Any = None, synthesizer: Any = N
             return empty
 
         background = priority == "background"
+        interim = priority == "interim"
         t_queued = time.perf_counter()
+        gate = (svc.gate.background_slot(duration) if background
+                else svc.gate.interim_slot() if interim else svc.gate.slot(duration))
         try:
-            async with (svc.gate.background_slot(duration) if background else svc.gate.slot(duration)):
+            async with gate:
                 t_start = time.perf_counter()
                 loop = asyncio.get_running_loop()
                 if words:
@@ -344,6 +374,8 @@ def create_app(settings: Settings, transcriber: Any = None, synthesizer: Any = N
                     result = await loop.run_in_executor(svc.stt_pool, svc.stt.transcribe, audio, language, prompt)
                 elapsed = time.perf_counter() - t_start
         except Busy:
+            if interim:  # expected whenever the service is busy: not worth a log line
+                raise HTTPException(503, "no free capacity now", headers={"Retry-After": "1"}) from None
             if background:
                 log.warning("background transcribe rejected: no free capacity (%d running, %d waiting, "
                             "%d background waiting, %.1fs audio)", svc.gate.running, svc.gate.waiting,

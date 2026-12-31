@@ -64,6 +64,11 @@ sends neither, and without them the request and the response are exactly as abov
   outside Meet's 30 s queue budget, at most `MEETPP_SPEECH_BACKGROUND_WAIT_S`, with at most
   `MEETPP_SPEECH_BACKGROUND_QUEUE` such requests waiting; otherwise **503** `no free capacity` +
   `Retry-After: 5`. `/health` → `background` / `background_queue` = such requests running / waiting.
+- `priority=interim` (the AI assistant's live text, while a person is still speaking): the
+  request never waits. It starts only if a background request could start right now (no other
+  request waits, fewer than `max_parallel - MEETPP_SPEECH_BACKGROUND_RESERVE` running); otherwise
+  **503** `no free capacity now` + `Retry-After: 1` at once, without a log line. `/health` →
+  `interim` / `interim_refused` = such requests running / refused since the start.
 
 Concurrency: at most **2 transcriptions run at once**, each in a worker thread.
 Requests that must wait may hold **up to 30 s of audio** in total; beyond that the

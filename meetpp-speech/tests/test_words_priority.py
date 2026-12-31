@@ -281,3 +281,52 @@ def test_background_settings_from_env(monkeypatch):
     monkeypatch.setenv("MEETPP_SPEECH_BACKGROUND_QUEUE", "2")
     s = Settings.from_env()
     assert (s.background_reserve, s.background_wait_s, s.background_queue_max) == (0, 30.0, 2)
+
+
+# --------------------------------------------------------------------------- priority=interim
+@pytest.mark.anyio
+async def test_interim_runs_only_on_free_capacity_and_never_waits():
+    """The assistant's live text: runs at once when nothing else runs, refused at once (503,
+    Retry-After 1) while a request runs or waits, and never delays the request after it."""
+    probe = Probe(delay=0.3)
+    app = await _app(probe, max_parallel=2, queue_max_s=30.0)
+    body = tone(1.0)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+            alone = await signed_post(c, "/transcribe?prompt=alone&priority=interim", body)
+            assert alone.status_code == 200 and alone.json()["text"]
+            out = {}
+
+            async def go(label, query, delay):
+                await anyio.sleep(delay)
+                t0 = time.monotonic()
+                r = await signed_post(c, f"/transcribe?prompt={label}{query}", body)
+                out[label] = (r.status_code, time.monotonic() - t0, r.headers.get("retry-after"))
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(go, "meet", "", 0.0)
+                tg.start_soon(go, "interim", "&priority=interim", 0.05)   # meet runs: refused at once
+                tg.start_soon(go, "meet2", "", 0.1)                         # the second slot, at once
+            h = (await c.get("/health")).json()
+    assert out["interim"][0] == 503 and out["interim"][2] == "1" and out["interim"][1] < 0.2
+    assert "interim" not in probe.runs
+    assert out["meet"][0] == out["meet2"][0] == 200
+    assert probe.runs["meet2"][0] < probe.runs["meet"][1]
+    assert h["interim"] == 0 and h["interim_refused"] == 1
+
+
+@pytest.mark.anyio
+async def test_a_running_interim_leaves_meet_a_slot():
+    probe = Probe(delay=0.4)
+    app = await _app(probe, max_parallel=2, queue_max_s=30.0)
+    body = tone(1.0)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+            async def go(label, query, delay):
+                await anyio.sleep(delay)
+                assert (await signed_post(c, f"/transcribe?prompt={label}{query}", body)).status_code == 200
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(go, "interim", "&priority=interim", 0.0)
+                tg.start_soon(go, "meet", "", 0.1)
+    assert probe.runs["meet"][0] < probe.runs["interim"][1]   # did not wait for the live guess
