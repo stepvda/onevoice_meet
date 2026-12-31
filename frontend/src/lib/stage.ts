@@ -15,6 +15,8 @@
  * or playback while it runs (restoring the previous presenter afterwards).
  */
 
+import { isAssistantIdentity } from "./assistantIdentity";
+
 export const BOARD_KEY = "meetpp:board";
 export const PLAYBACK_IDENTITY = "playback";
 
@@ -40,6 +42,25 @@ export function candidate(identity: string, screen: boolean): StageCandidate {
 }
 
 export const BOARD_CANDIDATE: StageCandidate = { key: BOARD_KEY, identity: BOARD_KEY, kind: "board" };
+
+/**
+ * Participants that never get a stream window of their own, nor a name tile:
+ * the server-side compositor (`composite-<room>`, shown full-bleed instead),
+ * the Meet++ agent (subscribe-only) and the AI assistant (no camera; it
+ * answers in the chat and is listed under People).
+ */
+export function hasNoTile(identity: string): boolean {
+  return identity.startsWith("composite-") || identity.startsWith("meetpp-") || isAssistantIdentity(identity);
+}
+
+/**
+ * The speaker the stage follows: the first active speaker that has a tile, so
+ * the AI assistant's voice never takes the stage. Null when no one with a tile
+ * is speaking (the caller keeps the last speaker).
+ */
+export function stageSpeaker(speakers: readonly { identity: string; isLocal?: boolean }[], skipLocal = false): string | null {
+  return speakers.find((p) => !(skipLocal && p.isLocal) && !hasNoTile(p.identity))?.identity ?? null;
+}
 
 /**
  * The main stream: the presenter when it is on the stage, else a screen share,

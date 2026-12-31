@@ -12,11 +12,7 @@ import { getAccessToken, requestAssistantDelegation } from "./auth";
 import { loadPendingToken } from "../routes/Lobby";
 import type { ChatMessageDTO } from "./api";
 
-export const ASSISTANT_IDENTITY_PREFIX = "ai-assistant-";
-
-export function isAssistantIdentity(identity: string | null | undefined): boolean {
-  return !!identity && identity.startsWith(ASSISTANT_IDENTITY_PREFIX);
-}
+export { ASSISTANT_IDENTITY_PREFIX, isAssistantIdentity } from "./assistantIdentity";
 
 export function roomToken(): string | null {
   return loadPendingToken()?.token ?? null;

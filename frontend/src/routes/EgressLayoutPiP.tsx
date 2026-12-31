@@ -15,8 +15,10 @@ import {
   BOARD_KEY,
   candidate,
   effectiveRoomLayout,
+  hasNoTile,
   kindOfKey,
   pickMainKey,
+  stageSpeaker,
   type StageCandidate,
 } from "../lib/stage";
 
@@ -240,7 +242,8 @@ export default function EgressLayoutPiP() {
       // The last speaker stays the speaker through a silence, as in the live
       // room (PresenterSpotlight keeps it too); otherwise the recording would
       // cut to an arbitrary camera at every pause.
-      const speaking = room.activeSpeakers.find((p) => !p.isLocal)?.identity;
+      // The AI assistant has no tile, so its voice does not take the stage.
+      const speaking = stageSpeaker(room.activeSpeakers, true);
       if (speaking) lastSpeaker = speaking;
       return pickMainKey(stage().cands, presenterId, lastSpeaker);
     }
@@ -370,11 +373,12 @@ export default function EgressLayoutPiP() {
     function pickPlaceholders(): { identity: string; name: string }[] {
       // Grid only: every real participant with no live video gets a name
       // tile. Camera muted, camera hardware dead, audio-only join — all
-      // land here. Composite/compositor bots stay invisible as before.
+      // land here. Composite/compositor bots stay invisible as before, and
+      // so does the AI assistant (no camera; it answers in the chat).
       if (isCompositeMain(pickMain())) return [];
       const out: { identity: string; name: string }[] = [];
       room.remoteParticipants.forEach((p) => {
-        if (p.identity.startsWith("composite-")) return;
+        if (hasNoTile(p.identity)) return;
         let hasLiveVideo = false;
         p.videoTrackPublications.forEach((pub) => {
           if (

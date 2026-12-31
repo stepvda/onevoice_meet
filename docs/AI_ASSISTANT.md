@@ -161,7 +161,10 @@ The flow, step by step:
 1. **Joining.** meeting-api mints a LiveKit token for `ai-assistant-<id>`.
    The agent joins visibly as "Chatbot (AI assistant)" and publishes its
    voice as a microphone track. The room metadata key `assistant` drives the
-   indicator for everyone, late joiners included.
+   indicator for everyone, late joiners included. It has no camera, so it
+   gets no tile on the stage nor in recordings (`hasNoTile` in
+   `frontend/src/lib/stage.ts`), and its voice never makes it the speaker
+   the stage follows.
 2. **Transcription.** The agent subscribes to every human participant's
    microphone. Each utterance goes to tier-2 Whisper first, with the
    glossary prompt from TRA-11, and falls back to tier 1. It is posted to

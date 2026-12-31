@@ -20,7 +20,9 @@ import {
   BOARD_KEY,
   candidate,
   effectiveRoomLayout,
+  hasNoTile,
   pickMainKey,
+  stageSpeaker,
   type RoomLayout,
   type StageCandidate,
 } from "../lib/stage";
@@ -155,9 +157,11 @@ function SpotlightStage({ boardForPublicOnly }: { boardForPublicOnly: boolean })
   // modes. Cheaper to always subscribe than to gate by layout (the event
   // fires regardless and toggling subscribe on/off is its own footgun).
   useEffect(() => {
+    // The AI assistant has no tile: while it speaks, the last person who
+    // spoke stays the speaker.
     const apply = () => {
-      const top = room.activeSpeakers[0];
-      if (top) setActiveSpeakerId(top.identity);
+      const top = stageSpeaker(room.activeSpeakers);
+      if (top) setActiveSpeakerId(top);
     };
     apply();
     room.on(RoomEvent.ActiveSpeakersChanged, apply);
@@ -177,12 +181,10 @@ function SpotlightStage({ boardForPublicOnly }: { boardForPublicOnly: boolean })
   const tracks: TrackReferenceOrPlaceholder[] = useMemo(() => {
     const me = room.localParticipant.identity;
     return rawTracks.filter((t) => {
-      // Hide the compositor bot from regular tiles — its screenshare
-      // track is consumed by the composite branch below (full-bleed) and
-      // its entry never belongs in a tile alongside humans. The Meet++
-      // agent is subscribe-only, but never give it a tile either.
-      if (t.participant.identity.startsWith("composite-")) return false;
-      if (t.participant.identity.startsWith("meetpp-")) return false;
+      // No tile for the compositor bot (its screenshare track is consumed
+      // by the composite branch below, full-bleed), the Meet++ agent or the
+      // AI assistant (no camera; it answers in the chat). lib/stage.ts.
+      if (hasNoTile(t.participant.identity)) return false;
       if (display.hideSelfView && t.participant.identity === me) return false;
       if (
         display.hideEmptyTiles &&

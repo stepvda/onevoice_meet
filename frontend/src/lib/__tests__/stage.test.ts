@@ -4,8 +4,10 @@ import {
   BOARD_KEY,
   candidate,
   effectiveRoomLayout,
+  hasNoTile,
   kindOfKey,
   pickMainKey,
+  stageSpeaker,
 } from "../stage";
 
 const alice = candidate("user-alice", false);
@@ -52,5 +54,37 @@ describe("effectiveRoomLayout", () => {
     expect(effectiveRoomLayout("grid", "camera", true)).toBe("speaker");
     expect(effectiveRoomLayout("grid", "camera", false)).toBe("grid");
     expect(effectiveRoomLayout("single-speaker", "board", false)).toBe("single-speaker");
+  });
+});
+
+describe("hasNoTile", () => {
+  it("gives no tile to the AI assistant, the compositor or the Meet++ agent", () => {
+    expect(hasNoTile("ai-assistant-01jabc")).toBe(true);
+    expect(hasNoTile("composite-room-1")).toBe(true);
+    expect(hasNoTile("meetpp-room-1")).toBe(true);
+  });
+
+  it("gives everyone else a tile, the playback included", () => {
+    expect(hasNoTile("user-alice")).toBe(false);
+    expect(hasNoTile("guest-7f3a")).toBe(false);
+    expect(hasNoTile("playback")).toBe(false);
+    expect(hasNoTile("my-ai-assistant-fan")).toBe(false);
+  });
+});
+
+describe("stageSpeaker", () => {
+  const ai = { identity: "ai-assistant-01jabc" };
+  const alice = { identity: "user-alice" };
+  const me = { identity: "user-me", isLocal: true };
+
+  it("skips the AI assistant while it speaks", () => {
+    expect(stageSpeaker([ai, alice])).toBe("user-alice");
+    expect(stageSpeaker([ai])).toBeNull();
+    expect(stageSpeaker([])).toBeNull();
+  });
+
+  it("skips the local participant only when asked (the recording page)", () => {
+    expect(stageSpeaker([me, alice])).toBe("user-me");
+    expect(stageSpeaker([me, ai, alice], true)).toBe("user-alice");
   });
 });
