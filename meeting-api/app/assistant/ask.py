@@ -44,7 +44,10 @@ from app.models import AssistantSession, ChatMessage, Meeting
 log = logging.getLogger("app.assistant")
 
 SAVE_EVERY_S = 0.35
-CONTEXT_CHARS = 24000
+#: The transcript sent with each question, newest lines first (about 60k tokens at most). One Voice
+#: cuts it to what the model in use reads in a spoken answer's time (services/meet_voice
+#: transcript_room, Qwen4 proposal NEW-08): deploy that platform change BEFORE this one.
+CONTEXT_CHARS = 240000
 HISTORY_TURNS = 12
 JOB_POLL_S = 5.0
 JOB_MAX_S = 4 * 3600.0
@@ -95,7 +98,7 @@ def _meeting_context(db, sess: AssistantSession, m: Meeting, participants: list[
         db.query(ChatMessage)
         .filter(ChatMessage.meeting_id == m.id, ChatMessage.kind == "transcript")
         .order_by(ChatMessage.id.desc())
-        .limit(600)
+        .limit(8000)
         .all()
     )
     lines: list[str] = []
