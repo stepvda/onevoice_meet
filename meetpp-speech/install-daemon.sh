@@ -9,6 +9,8 @@
 #   /opt/meetpp-speech/hf      the Whisper weights from the owner's Hugging Face cache
 #   /opt/meetpp-speech/etc/env the settings (root:_meetpp, 640), from ~/.config/meetpp-speech/env
 #   /opt/meetpp-speech/var     HOME, temporary files and the log (_meetpp, 700)
+#   /opt/meetpp-speech/voice   One Voice's voice-mode socket (_meetpp:<owner's group>, 750), when
+#                              install.sh --voice has built piper-venv/ (voice_socket.py)
 #
 # The new daemon must answer /health with the models warmed up within three minutes;
 # otherwise it is stopped and the LaunchAgent comes back (on an update of the daemon, there is none:
@@ -64,9 +66,15 @@ fi
 
 say "2/5 Code, venv, models and settings in $ROOT"
 mkdir -p "$ROOT/app" "$ROOT/hf/hub" "$ROOT/etc" "$ROOT/var/log" "$ROOT/var/tmp"
-rsync -a --delete --exclude .venv --exclude models --exclude tests --exclude __pycache__ --exclude .pytest_cache --exclude .DS_Store "$HERE/" "$ROOT/app/"
+rsync -a --delete --exclude .venv --exclude piper-venv --exclude models --exclude tests --exclude __pycache__ --exclude .pytest_cache --exclude .DS_Store "$HERE/" "$ROOT/app/"
 rsync -a --delete "$FROM/.venv/" "$ROOT/app/.venv/"
 rsync -a --delete "$FROM/models/" "$ROOT/app/models/"
+# piper (GPL-3.0) in its own venv, run as a separate program for One Voice's voice mode.
+if [ -x "$FROM/piper-venv/bin/python" ]; then
+  rsync -a --delete "$FROM/piper-venv/" "$ROOT/app/piper-venv/"
+else
+  rm -rf "$ROOT/app/piper-venv"
+fi
 SRC_HUB="$(cd "$OWNER_HOME/.cache/huggingface/hub" && pwd -P)"
 rsync -a --delete "$SRC_HUB/$MODEL_CACHE/" "$ROOT/hf/hub/$MODEL_CACHE/"
 # The weights may live in the cache's store shared by every model (hub/blobs/<xx>/<sha>),
@@ -85,6 +93,14 @@ done
 # install.sh writes the Kokoro paths into the env file, inside the owner's folder, which
 # _meetpp cannot read: point them (and any other path there) at this copy instead.
 sed -e "s#$FROM/#$ROOT/app/#g" -e "s#$OWNER_HOME/.cache/huggingface#$ROOT/hf#g" "$ENV_SRC" > "$ROOT/etc/env.new"
+# One Voice's voice mode: on once install.sh --voice has run, for the owner's user only, unless
+# the env file sets MEETPP_SPEECH_VOICE_SOCKET itself (an empty value keeps it off).
+VOICE_DIR="$ROOT/voice"
+OWNER_GROUP="$(id -gn "$OWNER")"
+if [ -x "$FROM/piper-venv/bin/python" ] && ! grep -qE '^[[:space:]]*MEETPP_SPEECH_VOICE_SOCKET=' "$ROOT/etc/env.new"; then
+  printf '\n# One Voice voice mode (added by install-daemon.sh)\nMEETPP_SPEECH_VOICE_SOCKET=%s\nMEETPP_SPEECH_VOICE_PEER_UIDS=%s\n' \
+    "$VOICE_DIR/voice.sock" "$OWNER_UID" >> "$ROOT/etc/env.new"
+fi
 left="$(grep -vE '^[[:space:]]*#' "$ROOT/etc/env.new" | grep -F "$OWNER_HOME" | cut -d= -f1 | paste -sd' ' - || true)"
 if [ -n "$left" ]; then
   rm -f "$ROOT/etc/env.new"
@@ -98,6 +114,11 @@ chown root:wheel "$ROOT" "$ROOT/etc"
 chmod 755 "$ROOT" "$ROOT/etc"
 chown -R "$SVC:$SVC" "$ROOT/var"
 chmod 700 "$ROOT/var"
+# The socket inherits this folder's group (BSD rule); the service makes it 660 and checks the
+# peer's user id as well.
+install -d -o "$SVC" -g "$OWNER_GROUP" -m 750 "$VOICE_DIR"
+chown "$SVC:$OWNER_GROUP" "$VOICE_DIR"
+chmod 750 "$VOICE_DIR"
 # Before anything stops: as _meetpp, with the daemon's settings, the packages load and every
 # file the settings name can be read (the venv's python is a link to Homebrew's).
 sudo -u "$SVC" env -i HOME="$ROOT/var" HF_HOME="$ROOT/hf" PYTHONDONTWRITEBYTECODE=1 PATH=/usr/bin:/bin /bin/bash -c '
@@ -114,6 +135,13 @@ for path in (s.kokoro_model, s.kokoro_voices):
         pass
 snapshot_download(s.model, local_files_only=True)
 print(f"{s.bind}:{s.port}, {s.model_name}, Kokoro {s.kokoro_model}")
+if s.voice_socket:
+    import subprocess
+    subprocess.run([str(s.piper_python), "-m", "piper", "--help"], check=True, capture_output=True)
+    with open(s.turn_model, "rb"):
+        pass
+    voices = sorted(p.stem for p in s.piper_voices.glob("*.onnx"))
+    print(f"voice socket {s.voice_socket}: piper runs, turn model readable, voices {', '.join(voices)}")
 PY
 ' check "$ROOT" || die "$SVC cannot load the service or read its files with $ROOT/etc/env (the LaunchAgent still runs)"
 
@@ -212,6 +240,16 @@ user="$(ps -o user= -p "$pid" | tr -d ' ')"
 echo "listening on ${bind:-127.0.0.1}:${port:-9310} as $user (pid $pid)"
 [ "$user" = "$SVC" ] || rollback
 grep -E 'Kokoro loaded|Whisper .* ready' <<<"$new" | tail -2
+vs="$(sed -n 's/^MEETPP_SPEECH_VOICE_SOCKET=//p' "$ROOT/etc/env" | tr -d "\"' " | tail -1)"
+if [ -n "$vs" ]; then
+  if [ -S "$vs" ]; then
+    echo "voice socket $vs: $(stat -f '%Sp %Su:%Sg' "$vs")"
+    grep -E 'voice: ' <<<"$new" | tail -3
+  else
+    echo "WARNING: no voice socket at $vs: Meet is served; voice mode stays on its fallback (voiced)"
+    grep -E 'voice' <<<"$new" | tail -5
+  fi
+fi
 echo
 echo "Done. The old LaunchAgent is kept as $AGENT.disabled-by-install-daemon; $FROM is no longer used."
 echo "It answers only through the tunnel, to Meet's containers on turn: check from meetpp-agent (One Voice Mail runbook 10 §E)."

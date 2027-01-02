@@ -274,7 +274,22 @@ def create_app(settings: Settings, transcriber: Any = None, synthesizer: Any = N
         await asyncio.to_thread(svc.warm_up)
         app.state.svc = svc
         svc_holder["svc"] = svc
+        voice = None
+        if settings.voice_socket:
+            # One Voice's voice mode (voice_socket.py). Optional: if it can't start, Meet's
+            # captions and TTS still run.
+            from .voice_socket import VoiceServer
+
+            try:
+                voice = VoiceServer(svc, settings)
+                await voice.start()
+            except Exception:
+                log.exception("voice socket %s did not start; serving Meet only", settings.voice_socket)
+                voice = None
+        app.state.voice = voice
         yield
+        if voice is not None:
+            await voice.close()
         svc.shutdown()
 
     app = FastAPI(title="meetpp-speech", version=__version__, lifespan=lifespan,
@@ -310,6 +325,7 @@ def create_app(settings: Settings, transcriber: Any = None, synthesizer: Any = N
             "warmup_s": svc.warmup_s,
             "uptime_s": int(time.time() - svc.started),
             "version": __version__,
+            "voice_socket": getattr(request.app.state, "voice", None) is not None,
         }
         mem = getattr(svc.stt, "memory_mb", None)
         if callable(mem) and out["ok"]:

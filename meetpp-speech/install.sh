@@ -4,6 +4,9 @@
 #   ./install.sh              venv + pinned deps + Kokoro files + whisper weights
 #   ./install.sh --launchd    ... and install/restart the LaunchAgent
 #   ./install.sh --dev        ... and the test dependencies (pytest, httpx)
+#   ./install.sh --voice      ... and One Voice's voice mode: piper in piper-venv/ and the voice
+#                             models (turn model, piper voices) copied from voiced's models folder
+#                             (--voice-models <dir>, default ~/Dev/onevoice/react/backend/voiced/models)
 #   ./install.sh --fresh      recreate .venv from scratch
 #   ./install.sh --uv         use uv even if a suitable python3 exists (bootstraps uv)
 #   ./install.sh --no-uv-bootstrap   never download uv; fail if no Python 3.11/3.12
@@ -28,15 +31,21 @@ KOKORO_BASE="https://github.com/thewh1teagle/kokoro-onnx/releases/download/model
 KOKORO_ONNX_SHA256="7d5df8ecf7d4b1878015a32686053fd0eebe2bc377234608764cc0ef3636a6c5"
 KOKORO_VOICES_SHA256="bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d"
 
-DO_LAUNCHD=0; DO_DEV=0; FRESH=0; UV_BOOTSTRAP=1; FORCE_UV=0
+DO_LAUNCHD=0; DO_DEV=0; DO_VOICE=0; FRESH=0; UV_BOOTSTRAP=1; FORCE_UV=0
+VOICE_MODELS="$HOME/Dev/onevoice/react/backend/voiced/models"
+PIPER_VENV="$HERE/piper-venv"
+want_models=0
 for arg in "$@"; do
+  if [ "$want_models" = 1 ]; then VOICE_MODELS="$arg"; want_models=0; continue; fi
   case "$arg" in
     --launchd) DO_LAUNCHD=1 ;;
     --dev) DO_DEV=1 ;;
+    --voice) DO_VOICE=1 ;;
+    --voice-models) want_models=1 ;;
     --fresh) FRESH=1 ;;
     --no-uv-bootstrap) UV_BOOTSTRAP=0 ;;
     --uv) FORCE_UV=1 ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -139,7 +148,61 @@ path = snapshot_download(sys.argv[1])
 print(f"    cached at {path}")
 PY
 
-# ---------------------------------------------------------------- 5. LaunchAgent
+# ---------------------------------------------------------------- 5. Voice mode (optional)
+# The turn model and piper voices, as voiced has them (SHA-256 checked), and piper in its own
+# venv: GPL-3.0, so it runs as a separate program and is never imported (piper_cli.py).
+VOICE_SHA256="
+2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f smart-turn-v3.onnx
+dc9caa6c313199ffb5ac698b6e542fa6cba388aeaf2731e25262e33b9810aef1 piper/en_US-bryce-medium.onnx
+7ceb1bc4af6d4e41b6d1edbb86c67e91e01eaa71f66db4cd0ae92ac704d415be piper/en_US-bryce-medium.onnx.json
+789c6c875726e627ddee93d51d8727859abe9c091c3d141591f4b83c2072e988 piper/en_US-john-medium.onnx
+af60f177b6b550f3d7a302720c0fb89e7f94a82b5dca464775ef63b1c69ba09a piper/en_US-john-medium.onnx.json
+5849957f929cbf720c258f8458692d6103fff2f0e3d3b19c8259474bb06a18d4 piper/en_US-kristin-medium.onnx
+5681426d4aead22195de70531eeeeddb46493cfaffc5764b2ea3db73428b651c piper/en_US-kristin-medium.onnx.json
+6f52a751e2349abe7a76735eb09dc1875298c77ea2342ffd2fef79ff81b87f22 piper/en_US-ljspeech-medium.onnx
+141d612cc0a95ed7efc1ca936b845c2364967f2e9217c5dbfcf69fc4d6c65860 piper/en_US-ljspeech-medium.onnx.json
+b9739443232a80a59c7d18810dd856899bf16a7964725f5ab81ea49b1351cb71 piper/en_US-norman-medium.onnx
+6c2db7f558a4a8deb9fe822583c1c5105f6c4e834dd0f9de8ad17a888ee9fe1d piper/en_US-norman-medium.onnx.json
+"
+if [ "$DO_VOICE" = 1 ]; then
+  say "Voice mode: piper in $PIPER_VENV (GPL-3.0: a separate program, never imported)"
+  if [ -x "$PIPER_VENV/bin/python" ] && ! py_ok "$PIPER_VENV/bin/python"; then rm -rf "$PIPER_VENV"; fi
+  if [ "$FRESH" = 1 ]; then rm -rf "$PIPER_VENV"; fi
+  if [ -n "$UV" ]; then
+    [ -x "$PIPER_VENV/bin/python" ] || "$UV" venv --python "$PY_WANT" "$PIPER_VENV"
+    "$UV" pip install --python "$PIPER_VENV/bin/python" --no-deps --only-binary :all: -r "$HERE/requirements-piper.txt"
+  else
+    [ -x "$PIPER_VENV/bin/python" ] || "$PY" -m venv "$PIPER_VENV"
+    "$PIPER_VENV/bin/python" -m pip install --quiet --upgrade pip
+    "$PIPER_VENV/bin/python" -m pip install --quiet --no-deps --only-binary=:all: -r "$HERE/requirements-piper.txt"
+  fi
+  "$PIPER_VENV/bin/python" -m piper --help >/dev/null || die "piper does not run from $PIPER_VENV"
+  echo "    piper $("$PIPER_VENV/bin/python" -c 'import importlib.metadata as m; print(m.version("piper-tts"))') runs"
+
+  say "Voice models -> $MODELS (from $VOICE_MODELS)"
+  [ -d "$VOICE_MODELS" ] || die "no voice models at $VOICE_MODELS (pass --voice-models <dir>)"
+  mkdir -p "$MODELS/piper"
+  echo "$VOICE_SHA256" | while read -r sha rel; do
+    [ -n "$sha" ] || continue
+    dest="$MODELS/$rel"
+    if [ -f "$dest" ] && [ "$(shasum -a 256 "$dest" | cut -d' ' -f1)" = "$sha" ]; then continue; fi
+    [ -f "$VOICE_MODELS/$rel" ] || die "$VOICE_MODELS/$rel is missing"
+    cp "$VOICE_MODELS/$rel" "$dest.part"
+    [ "$(shasum -a 256 "$dest.part" | cut -d' ' -f1)" = "$sha" ] || { rm -f "$dest.part"; die "checksum mismatch for $rel"; }
+    mv "$dest.part" "$dest"
+    echo "    $rel: checksum ok"
+  done
+  cp "$VOICE_MODELS"/piper/MODEL_CARD.*.txt "$MODELS/piper/" 2>/dev/null || true
+  "$VENV/bin/python" - "$HERE" "$MODELS/smart-turn-v3.onnx" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from meetpp_speech.turn import TurnDetector
+t = TurnDetector(sys.argv[2]); t.load()
+print(f"    {t.name} loads")
+PY
+fi
+
+# ---------------------------------------------------------------- 6. LaunchAgent
 if [ "$DO_LAUNCHD" = 1 ]; then
   say "LaunchAgent $LABEL"
   mkdir -p "$ENV_DIR" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"

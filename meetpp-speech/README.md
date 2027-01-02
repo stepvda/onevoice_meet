@@ -151,6 +151,39 @@ service retries the bind every 5 s before it loads any model.
 | `MEETPP_SPEECH_BACKGROUND_QUEUE` | `8` | background requests allowed to wait |
 | `KOKORO_THREADS` | `4` | onnxruntime threads for TTS |
 | `MEETPP_SPEECH_LOG_LEVEL` | `INFO` | |
+| `MEETPP_SPEECH_VOICE_SOCKET` | — (off) | One Voice's voice mode on a Unix socket (below); install-daemon.sh sets it once `install.sh --voice` has run |
+| `MEETPP_SPEECH_VOICE_PEER_UIDS` | this service's user | user ids that may connect (install-daemon.sh: the owner's) |
+| `MEETPP_SPEECH_VOICE_LANGUAGE` | — (detect) | fix voice mode's recognition language, e.g. `nl` |
+| `MEETPP_SPEECH_PIPER_VOICE` | `en_US-ljspeech-medium` | piper voice for a request that names none (or an unknown one) |
+| `MEETPP_SPEECH_PIPER_SPARE` / `_IDLE_S` | `1` / `900` | keep one loaded piper process for the voice in use; stop it after 15 min unused |
+| `MEETPP_SPEECH_TURN_THREADS` | `4` | onnxruntime threads for the turn model |
+
+## One Voice's voice mode (Unix socket)
+
+One Voice's voice mode used its own speech sidecar (voiced). With `MEETPP_SPEECH_VOICE_SOCKET`
+set, this service serves voice mode instead, on a Unix socket that speaks voiced's protocol
+(`meetpp_speech/voice_protocol.py`, a copy of One Voice's `voiced/protocol.py`), so the Mac keeps
+one set of speech models:
+
+| Request | Served by |
+|---|---|
+| `asr` | Whisper, through Meet's own queue. `"kind":"partial"` (live text while the person speaks) runs only on free capacity and is refused at once otherwise (`busy`), like `priority=interim`; the final line waits like one of Meet's. The language is detected. |
+| `eot` | Smart Turn v3 (`meetpp_speech/turn.py`, CPU), the probability that the speaker has finished |
+| `tts` | piper voices through the piper CLI (`meetpp_speech/piper_cli.py`), Kokoro voices through this service's Kokoro (Meet's `/tts` slot and queue) |
+| `health`, `warm` | engines and voices; `warm` readies a piper process for the voice named |
+| `asr_stream` | `unsupported_op` (voice mode then sends batch partials) |
+
+piper is GPL-3.0-or-later and this repository is MIT: piper is never imported, it runs as a
+separate program from its own venv, `piper-venv/` (`requirements-piper.txt`), with a minimal
+environment (never this service's secret).
+
+```bash
+./install.sh --voice     # piper-venv/ + the turn model and piper voices from voiced's models folder
+sudo ./install-daemon.sh # adds the socket (/opt/meetpp-speech/voice/voice.sock) for the owner's user
+```
+
+On One Voice's side, `react/local/run/voice.env`: `ONEVOICE_VOICED_SOCKET=/opt/meetpp-speech/voice/voice.sock`
+and `ONEVOICE_VOICED_FALLBACK_SOCKET=<voiced.sock>` (used while this socket is missing).
 
 ## As its own service user (production)
 

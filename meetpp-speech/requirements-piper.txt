@@ -1,0 +1,14 @@
+# piper for One Voice's voice mode, in its own venv (install.sh --voice -> piper-venv/).
+#
+# piper-tts is GPL-3.0-or-later; this repository is MIT. meetpp-speech never imports it: it runs
+# `piper-venv/bin/python -m piper` as a separate program (meetpp_speech/piper_cli.py). Keep it
+# out of requirements.txt and out of .venv.
+#
+# A full lock, installed with --no-deps --only-binary=:all: (as requirements.txt).
+piper-tts==1.6.1
+onnxruntime==1.30.0
+numpy==2.5.3
+pathvalidate==3.3.1
+flatbuffers==25.12.19
+protobuf==7.36.2
+packaging==26.3

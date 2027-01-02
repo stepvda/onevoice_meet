@@ -62,9 +62,10 @@ class Transcriber:
             "peak_mb": round(mx.get_peak_memory() / 1e6, 1),
         }
 
-    def transcribe(self, audio: np.ndarray, language: str = "en", prompt: str | None = None,
+    def transcribe(self, audio: np.ndarray, language: str | None = "en", prompt: str | None = None,
                    words: bool = False) -> dict[str, Any]:
-        """Blocking; run it in a worker thread. `audio` is 16 kHz mono float32.
+        """Blocking; run it in a worker thread. `audio` is 16 kHz mono float32. `language` None:
+        Whisper detects it (One Voice's voice mode); the result's "language" says which.
 
         `words` (opt-in, /transcribe?words=1): Whisper's word timestamps are switched on and its
         segments, each with its words, are returned as well under "timed_segments"."""
@@ -104,6 +105,8 @@ class Transcriber:
             "temperature": temperature,
             "segments": len(segments),
         }
+        if language is None:  # detected: say which (Meet always names its language)
+            out["language"] = result.get("language")
         if words:
             out["timed_segments"] = segments
         return out
