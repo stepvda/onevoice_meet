@@ -140,8 +140,10 @@ if s.voice_socket:
     subprocess.run([str(s.piper_python), "-m", "piper", "--help"], check=True, capture_output=True)
     with open(s.turn_model, "rb"):
         pass
-    voices = sorted(p.stem for p in s.piper_voices.glob("*.onnx"))
-    print(f"voice socket {s.voice_socket}: piper runs, turn model readable, voices {', '.join(voices)}")
+    # No apostrophe anywhere in this block: it is the single-quoted argument of bash -c, and
+    # one ends it (2027-01-02: a join written with apostrophes broke the check; nothing restarted).
+    names = ", ".join(sorted(p.stem for p in s.piper_voices.glob("*.onnx")))
+    print(f"voice socket {s.voice_socket}: piper runs, turn model readable, voices {names}")
 PY
 ' check "$ROOT" || die "$SVC cannot load the service or read its files with $ROOT/etc/env (the LaunchAgent still runs)"
 
